@@ -206,7 +206,7 @@ test("AcpCommandStore persists to disk, enforces live > workspace > fallback pre
     store1.dispose();
     store2.dispose();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -263,7 +263,7 @@ test("AcpSessionRuntime & AcpDirector capture available_commands_update before, 
       director.dispose();
     }
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    try { rmSync(cwd, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
   }
 });
 

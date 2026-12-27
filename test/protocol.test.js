@@ -12,7 +12,11 @@ import { AcpSessionRuntime } from "../src/protocol/runtime.js";
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "dsh-acp-proto-"));
-  return Promise.resolve().then(() => fn(dir)).finally(() => rmSync(dir, { recursive: true, force: true }));
+  return Promise.resolve().then(() => fn(dir)).finally(() => {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 });
+    } catch {}
+  });
 }
 
 function writeFakeAgent(dir, body) {

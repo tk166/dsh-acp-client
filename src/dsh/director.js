@@ -56,6 +56,10 @@ export class AcpDirector {
     this.onAvailableCommands = typeof hooks.onAvailableCommands === "function" ? hooks.onAvailableCommands : undefined;
     this.onStartupTiming = typeof hooks.onStartupTiming === "function" ? hooks.onStartupTiming : undefined;
     this.isSessionActive = typeof hooks.isSessionActive === "function" ? hooks.isSessionActive : undefined;
+    this.prepareSession = typeof hooks.prepareSession === "function" ? hooks.prepareSession : undefined;
+    this.transformPrompt = typeof hooks.transformPrompt === "function" ? hooks.transformPrompt : undefined;
+    this.beforePrompt = typeof hooks.beforePrompt === "function" ? hooks.beforePrompt : undefined;
+    this.honorFullAccessPermissions = Boolean(hooks.honorFullAccessPermissions ?? config.honorFullAccessPermissions);
     this.sessionStore = isObject(hooks.sessionStore) ? hooks.sessionStore : undefined;
     this.reportedContextWindow = undefined;
     this.contextWindows = new Map();
@@ -141,6 +145,18 @@ export class AcpDirector {
       if (typeof hooks.onAvailableCommands === "function") this.onAvailableCommands = hooks.onAvailableCommands;
       if (typeof hooks.onStartupTiming === "function") this.onStartupTiming = hooks.onStartupTiming;
       if (typeof hooks.isSessionActive === "function") this.isSessionActive = hooks.isSessionActive;
+      if (Object.hasOwn(hooks, "prepareSession")) {
+        this.prepareSession = typeof hooks.prepareSession === "function" ? hooks.prepareSession : undefined;
+      }
+      if (Object.hasOwn(hooks, "transformPrompt")) {
+        this.transformPrompt = typeof hooks.transformPrompt === "function" ? hooks.transformPrompt : undefined;
+      }
+      if (Object.hasOwn(hooks, "beforePrompt")) {
+        this.beforePrompt = typeof hooks.beforePrompt === "function" ? hooks.beforePrompt : undefined;
+      }
+      if (Object.hasOwn(hooks, "honorFullAccessPermissions")) {
+        this.honorFullAccessPermissions = Boolean(hooks.honorFullAccessPermissions);
+      }
     }
     const prevTtl = this.idleTtlMs;
     const rawTtl = this.launchHooks.idleTtlMs !== undefined ? this.launchHooks.idleTtlMs : this.config.idleTtlMs;
@@ -228,6 +244,86 @@ export class AcpDirector {
     return router;
   }
 
+  subagentSnapshot(sessionId, agentId) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const key = processKey(sessionId, id);
+    const host = this.hosts.get(key);
+    const router = this.routers.get(key);
+    const available = Boolean(host && !host.disposed && !host.exited);
+    const connectionId = host && typeof host.connectionId === "string" && host.connectionId !== ""
+      ? host.connectionId
+      : `${key}:offline`;
+    const children = [];
+    if (router && router.nodes) {
+      for (const node of router.nodes) {
+        if (!node) continue;
+        const childId = trimmed(node.acpSessionId) || trimmed(node.parentToolCallId) || trimmed(node.name);
+        if (childId === "") continue;
+        const runtimeMeta = host && host.childSessions && node.acpSessionId
+          ? host.childSessions.get(node.acpSessionId)
+          : undefined;
+        const running = node.status === "running" || node.asyncPending === true;
+        const cancellable = Boolean(
+          running
+          && available
+          && trimmed(node.acpSessionId) !== ""
+          && (node.cancellable === true || runtimeMeta?.cancellable === true || host.generation === 2)
+        );
+        const mirrorSessionId = node.mirror && typeof node.mirror.sessionId === "string"
+          ? node.mirror.sessionId
+          : "";
+        children.push({
+          id: childId,
+          acpSessionId: trimmed(node.acpSessionId),
+          ...(mirrorSessionId !== "" ? { dshSessionId: mirrorSessionId } : {}),
+          kind: "acp",
+          name: trimmed(node.name) || childId,
+          label: trimmed(node.label) || trimmed(node.title) || trimmed(node.description) || trimmed(node.name) || childId,
+          status: trimmed(node.status) || "running",
+          cancellable,
+          ...(trimmed(node.summary) !== "" ? { summary: trimmed(node.summary) } : {}),
+          ...(trimmed(node.error) !== "" ? { error: trimmed(node.error) } : {})
+        });
+      }
+    }
+    const revision = children.length + (router && Number.isSafeInteger(router.seq) ? router.seq : 0);
+    return {
+      available,
+      connectionId,
+      revision,
+      controlRevision: 1,
+      children
+    };
+  }
+
+  async cancelSubagent(sessionId, childId, { connectionId, revision, agentId } = {}) {
+    const id = trimmed(agentId) || CODEBUDDY_ID;
+    const key = processKey(sessionId, id);
+    const host = this.hosts.get(key);
+    if (!host || host.disposed || host.exited) {
+      throw Object.assign(new Error("subagent-unavailable"), { code: "subagent-unavailable" });
+    }
+    const snap = this.subagentSnapshot(sessionId, id);
+    if (typeof connectionId === "string" && connectionId !== "" && connectionId !== snap.connectionId) {
+      throw Object.assign(new Error("subagent-stale"), { code: "subagent-stale" });
+    }
+    if (Number.isSafeInteger(revision) && revision > snap.revision) {
+      throw Object.assign(new Error("subagent-stale"), { code: "subagent-stale" });
+    }
+    const target = snap.children.find((c) => c.id === childId || c.acpSessionId === childId);
+    if (!target) {
+      throw Object.assign(new Error("subagent-unavailable"), { code: "subagent-unavailable" });
+    }
+    if (!target.cancellable || !target.acpSessionId) {
+      throw Object.assign(new Error("subagent-cancel-unsupported"), { code: "subagent-cancel-unsupported" });
+    }
+    const cancelled = host.cancelBackground({ type: "subagent", id: target.acpSessionId });
+    if (!cancelled) {
+      throw Object.assign(new Error("subagent-cancel-unsupported"), { code: "subagent-cancel-unsupported" });
+    }
+    return { cancelled: true, kind: "acp", childId: target.id, connectionId: snap.connectionId, revision: snap.revision };
+  }
+
   _evictForCapacity() {
     while (this.hosts.size >= this.maxHosts) {
       let oldestKey = null;
@@ -257,6 +353,27 @@ export class AcpDirector {
           { code: "host-limit", status: 429 }
         );
       }
+    }
+  }
+
+  setSessionHooks(hooks = {}) {
+    if (!isObject(hooks)) return;
+    if (Object.hasOwn(hooks, "prepareSession")) {
+      this.prepareSession = typeof hooks.prepareSession === "function" ? hooks.prepareSession : undefined;
+    }
+    if (Object.hasOwn(hooks, "transformPrompt")) {
+      this.transformPrompt = typeof hooks.transformPrompt === "function" ? hooks.transformPrompt : undefined;
+    }
+    if (Object.hasOwn(hooks, "beforePrompt")) {
+      this.beforePrompt = typeof hooks.beforePrompt === "function" ? hooks.beforePrompt : undefined;
+    }
+    if (Object.hasOwn(hooks, "honorFullAccessPermissions")) {
+      this.honorFullAccessPermissions = Boolean(hooks.honorFullAccessPermissions);
+    }
+    for (const host of this.hosts.values()) {
+      if (!host) continue;
+      host.prepareSession = this.prepareSession;
+      host.honorFullAccessPermissions = this.honorFullAccessPermissions;
     }
   }
 
@@ -298,6 +415,8 @@ export class AcpDirector {
             });
           }
         },
+        prepareSession: (context) => (typeof this.prepareSession === "function" ? this.prepareSession(context) : undefined),
+        honorFullAccessPermissions: this.honorFullAccessPermissions,
         sessionStore: this.sessionStore,
         dshSessionId: sessionId === undefined || sessionId === null ? "" : String(sessionId),
         agentId: id

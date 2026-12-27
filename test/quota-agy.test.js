@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -134,8 +135,8 @@ test("agyCandidates prefers the override, then PATH, then the default install", 
   assert.deepEqual(agyCandidates({ AGY_BIN: "/opt/agy" }, "/home/me"), [
     "/opt/agy",
     "agy",
-    "/home/me/.local/bin/agy",
-    "/home/me/.local/bin/agy.real",
+    join("/home/me", ".local", "bin", "agy"),
+    join("/home/me", ".local", "bin", "agy.real"),
   ]);
 });
 
@@ -409,6 +410,29 @@ test("loadAgy keeps fresh HTTP weekly Gemini quota and fills only missing 5h fro
 
     releaseSecondCli(initialCli);
     await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    if (previous === undefined) delete process.env.ANTIGRAVITY_ACCESS_TOKEN;
+    else process.env.ANTIGRAVITY_ACCESS_TOKEN = previous;
+  }
+});
+
+test("loadAgy falls back to CLI on non-darwin when ANTIGRAVITY_ACCESS_TOKEN is unset", async (t) => {
+  if (process.platform === "darwin") {
+    t.skip("non-darwin CLI fallback test");
+    return;
+  }
+  const previous = process.env.ANTIGRAVITY_ACCESS_TOKEN;
+  delete process.env.ANTIGRAVITY_ACCESS_TOKEN;
+  let cliCalls = 0;
+  const cliLoader = async () => {
+    cliCalls += 1;
+    return parseCliQuota(CLI_OUTPUT);
+  };
+  try {
+    const result = await loadAgy(async () => { throw new Error("should not call HTTP without token"); }, () => Date.now(), cliLoader, true);
+    assert.equal(cliCalls, 1);
+    assert.equal(result.status, "ok");
+    assert.equal(result.windows.length, 4);
   } finally {
     if (previous === undefined) delete process.env.ANTIGRAVITY_ACCESS_TOKEN;
     else process.env.ANTIGRAVITY_ACCESS_TOKEN = previous;

@@ -537,7 +537,9 @@ test("web client registers composer live stats, settings updates & header badge 
       "conversation.composer.dock:acp-live-stats",
       "plugins.bundle.config:dsh-acp-client",
       "conversation.session.header.utilities:acp-quota",
-      "conversation.session.header.utilities:acp-update-badge"
+      "conversation.hero.options:acp-quota-hero",
+      "conversation.session.header.utilities:acp-update-badge",
+      "tool.call.toolview:acp_native_result"
     ]
   );
   for (const stop of effects) stop();

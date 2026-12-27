@@ -18,7 +18,8 @@ import {
   noPromptMessage,
   titleFromTitleRequest,
   userTurnContent,
-  userTurnKey
+  userTurnKey,
+  userTurnMessageIds
 } from "./prompt.js";
 import { TurnRegistry } from "./tool-executor.js";
 import {
@@ -31,6 +32,42 @@ import {
 import { serviceOf, trimmed } from "../util.js";
 
 const DEFAULT_REGISTRY = new TurnRegistry();
+const DELIVERED_IDS_BY_HOST = new WeakMap();
+const MAX_DELIVERED_IDS = 64;
+
+function deliveredStateFor(host) {
+  if (!host || typeof host !== "object") return undefined;
+  const currentAcpId = typeof host.sessionId === "string" ? host.sessionId : "";
+  let entry = DELIVERED_IDS_BY_HOST.get(host);
+  if (!entry) {
+    entry = { acpSessionId: currentAcpId, ids: new Set() };
+    DELIVERED_IDS_BY_HOST.set(host, entry);
+    return entry;
+  }
+  if (currentAcpId !== "" && entry.acpSessionId !== "" && entry.acpSessionId !== currentAcpId) {
+    entry.acpSessionId = currentAcpId;
+    entry.ids.clear();
+  } else if (currentAcpId !== "" && entry.acpSessionId === "") {
+    entry.acpSessionId = currentAcpId;
+  }
+  return entry;
+}
+
+function recordDeliveredMessageIds(host, ids) {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  const entry = deliveredStateFor(host);
+  if (!entry) return;
+  for (const id of ids) {
+    if (typeof id !== "string" || id === "") continue;
+    entry.ids.delete(id);
+    entry.ids.add(id);
+    while (entry.ids.size > MAX_DELIVERED_IDS) {
+      const oldest = entry.ids.values().next().value;
+      if (oldest === undefined) break;
+      entry.ids.delete(oldest);
+    }
+  }
+}
 
 function agentOf(ctx, options) {
   const agents = serviceOf(ctx, "agents");
@@ -212,14 +249,48 @@ export async function* streamTurn(options, deps = {}) {
       yield finishError(`${label} adapter is not initialized`, "PROVIDER");
       return;
     }
+    const beforePrompt = typeof deps.beforePrompt === "function"
+      ? deps.beforePrompt
+      : (typeof director.beforePrompt === "function" ? director.beforePrompt : undefined);
+    if (beforePrompt) {
+      try {
+        await beforePrompt({ dshSessionId: sessionId, agentId, cwd, agent, signal });
+      } catch (err) {
+        if ((signal !== undefined && signal.aborted) || isSuperseded()) {
+          yield finishAborted();
+          return;
+        }
+        yield finishError(err && err.message ? String(err.message) : `${label} prompt blocked`, "INVALID_ARGS");
+        return;
+      }
+    }
 
     // Overlap cold CLI startup with attachment/image preparation.
     if (typeof director.prewarm === "function") {
       try { void director.prewarm(sessionId, agentId, cwd).catch(() => {}); } catch {}
     }
+
+    let host;
+    let subagentRouter;
+    try {
+      host = director.hostFor(sessionId, agentId);
+      subagentRouter = typeof director.routerFor === "function"
+        ? director.routerFor(sessionId, agentId)
+        : undefined;
+    } catch (err) {
+      yield finishError(err && err.message ? String(err.message) : `${label} failed to initialize host`, "PROVIDER");
+      return;
+    }
+
+    const deliveredState = deliveredStateFor(host);
+    const effectiveContent = deliveredState && deliveredState.ids.size > 0
+      ? userTurnContent(options && options.messages, { excludeIds: deliveredState.ids })
+      : content;
+    const deliveredIdsForTurn = userTurnMessageIds(options && options.messages);
+
     let prompt;
     try {
-      prompt = await acpPromptFromContent(content, { attachments: serviceOf(ctx, "attachments"), signal });
+      prompt = await acpPromptFromContent(effectiveContent, { attachments: serviceOf(ctx, "attachments"), signal });
     } catch (err) {
       if ((signal !== undefined && signal.aborted) || isSuperseded()) {
         yield finishAborted();
@@ -244,17 +315,35 @@ export async function* streamTurn(options, deps = {}) {
         return;
       }
     }
-
-    let host;
-    let subagentRouter;
-    try {
-      host = director.hostFor(sessionId, agentId);
-      subagentRouter = typeof director.routerFor === "function"
-        ? director.routerFor(sessionId, agentId)
-        : undefined;
-    } catch (err) {
-      yield finishError(err && err.message ? String(err.message) : `${label} failed to initialize host`, "PROVIDER");
-      return;
+    const transformPrompt = typeof deps.transformPrompt === "function"
+      ? deps.transformPrompt
+      : (typeof director.transformPrompt === "function" ? director.transformPrompt : undefined);
+    let commitPromptTransform;
+    if (transformPrompt) {
+      try {
+        const transformed = await transformPrompt({
+          dshSessionId: sessionId,
+          agentId,
+          cwd,
+          conversationId: host && host.sessionId ? host.sessionId : undefined,
+          prompt,
+          agent,
+          signal
+        });
+        if (Array.isArray(transformed)) {
+          prompt = transformed;
+        } else if (transformed && typeof transformed === "object" && Array.isArray(transformed.prompt)) {
+          prompt = transformed.prompt;
+          if (typeof transformed.commit === "function") commitPromptTransform = transformed.commit;
+        }
+      } catch (err) {
+        if ((signal !== undefined && signal.aborted) || isSuperseded()) {
+          yield finishAborted();
+          return;
+        }
+        yield finishError(err && err.message ? String(err.message) : `${label} failed to prepare prompt`, "PROVIDER");
+        return;
+      }
     }
     const modelId = selectedModelId(options);
     const catalog = catalogFromDeps(deps, agentId);
@@ -303,6 +392,10 @@ export async function* streamTurn(options, deps = {}) {
       return;
     }
     registry.set(sessionId, turn);
+    recordDeliveredMessageIds(host, deliveredIdsForTurn);
+    if (typeof commitPromptTransform === "function") {
+      try { commitPromptTransform(); } catch {}
+    }
     turn.start();
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-acp-client",
-  "version": "0.5.2",
+  "version": "0.5.2-sa01",
   "description": "Use ACP agents (CodeBuddy, Claude, Codex, Grok, Antigravity, Kimi, GLM, MiniMax, and Qwen) from the DSH Agent preset picker and main conversation. Includes per-agent subscription quota chips.",
   "type": "module",
   "main": "src/index.js",
@@ -10,7 +10,9 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "build:client": "node scripts/build-client.mjs",
+    "test": "node --import ./test/helpers/register-dsh-loader.mjs --test test/*.test.js",
+    "test:standalone": "node --test test/catalog-refresh.test.js test/protocol.test.js test/quota-agy.test.js test/quota-client.test.js test/quota-codebuddy.test.js test/quota-proxy.test.js test/quota.test.js test/updater.test.js test/safe-fs.test.js"
   },
   "files": [
     "src",
@@ -29,7 +31,8 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-model-selection",
-        "@deepseek-ai/dsh-client-ui-renderer"
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-input-trigger"
       ]
     }
   },
@@ -71,6 +74,18 @@
     "@deepseek-ai/dsh-llm": {
       "optional": true
     },
+    "@deepseek-ai/dsh-agent": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-session": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-brand": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-schedule": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },
@@ -79,11 +94,16 @@
     }
   },
   "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-agent": "^0.3.0-rc.1 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "^0.3.0-rc.1 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-brand": "^0.3.0-rc.1 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-schedule": "^0.3.0-rc.1 || ^0.4.0-rc.1",
     "react": "^18.2.0 || ^19.3.1",
-    "react-dom": "^18.2.0 || ^19.3.1",
-    "@deepseek-ai/dsh-llm": "^0.1.5-rc.2 || ^0.2.0-rc.1 || ^0.3.0-rc.1"
+    "react-dom": "^18.2.0 || ^19.3.1"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.9.1"
+    "@agentclientprotocol/sdk": "2.9.1",
+    "js-yaml": "^5.6.1"
   }
 }

@@ -15,7 +15,9 @@ import { TurnMachine, drainTurnStep } from "../src/state/turn-machine.js";
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "dsh-acp-elic-"));
-  return Promise.resolve().then(() => fn(dir)).finally(() => rmSync(dir, { recursive: true, force: true }));
+  return Promise.resolve().then(() => fn(dir)).finally(() => {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
+  });
 }
 
 function writeFakeAgent(dir, body) {

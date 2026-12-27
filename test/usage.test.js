@@ -509,7 +509,7 @@ test("runtime tracks Grok live _meta.totalTokens and emits whole-turn rollup usa
     });
   } finally {
     host.dispose();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
   }
 });
 

@@ -68,7 +68,9 @@ function feed(bridge, update, sessionId = "root") {
 
 function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "dsh-acp-bg-"));
-  return Promise.resolve().then(() => fn(dir)).finally(() => rmSync(dir, { recursive: true, force: true }));
+  return Promise.resolve().then(() => fn(dir)).finally(() => {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
+  });
 }
 
 test("readBackgroundSnapshot treats omitted and null as not reporting", () => {

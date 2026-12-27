@@ -754,8 +754,8 @@ test("P1: #ensureSession serializes cross-workspace starts and checks resume/per
       rt.dispose();
     }
   } finally {
-    rmSync(dirA, { recursive: true, force: true });
-    rmSync(dirB, { recursive: true, force: true });
+    try { rmSync(dirA, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
+    try { rmSync(dirB, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
   }
 });
 

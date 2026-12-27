@@ -313,11 +313,19 @@ test("subagent-mirror serializes concurrent flush() and close() cleanly", async 
   assert.ok(events.length > 0);
 });
 
-test("background-jobs rejects symlinked output_file pointing outside allowed roots", async () => {
+test("background-jobs rejects symlinked output_file pointing outside allowed roots", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "dsh-bg-reg-"));
   try {
     const link = join(dir, "hosts-link");
-    symlinkSync("/etc/hosts", link);
+    try {
+      symlinkSync(process.platform === "win32" ? process.execPath : "/etc/hosts", link);
+    } catch (err) {
+      if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EACCES")) {
+        t.skip("Windows symlink creation requires Developer Mode or elevated privileges");
+        return;
+      }
+      throw err;
+    }
     const updates = [];
     const jobs = new BackgroundJobs({
       jobs: {

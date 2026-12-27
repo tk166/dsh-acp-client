@@ -92,6 +92,25 @@ test("isHarnessSnapshot & userTurnKey separate human steering prompts from DSH i
   const kImg = userTurnKey([u1, a1, t1, imgMsg]);
   assert.notEqual(kImg, "");
   assert.notEqual(kImg, k1);
+
+  // Subagent settlement & durable schedule messages MUST NOT be dropped as harness snapshots
+  const subagentSettled = {
+    role: "user",
+    id: "sub1",
+    content: [{ type: "text", text: "Background subagent codex-vibe-analyzer finished. Its closing message: done" }],
+    source: { kind: "subagent-settled", form: "notice", senderSessionId: "child-1" }
+  };
+  const scheduleMsg = {
+    role: "user",
+    id: "sch1",
+    content: [{ type: "text", text: "Scheduled patrol check" }],
+    source: { kind: "schedule" }
+  };
+  assert.equal(isHarnessSnapshot(subagentSettled), false);
+  assert.equal(isHarnessSnapshot(scheduleMsg), false);
+  assert.equal(userTurnContent([u1, a1, subagentSettled]).length, 1);
+  assert.match(userTurnContent([u1, a1, subagentSettled])[0].text, /codex-vibe-analyzer/);
+  assert.equal(userTurnContent([u1, a1, scheduleMsg])[0].text, "Scheduled patrol check");
 });
 
 test("End-to-end ACP v1: mid-turn steer cancels active prompt, preserves session across >300ms cancel ack, and delivers steered prompt", async () => {
@@ -663,4 +682,76 @@ test("CodeBuddy post-cancel settle retries spurious empty cancelled and normaliz
   } finally {
     host.dispose();
   }
+});
+
+test("back-to-back steered callbacks after empty step-1 do not duplicate already-delivered callback message", async () => {
+  const receivedPrompts = [];
+  let callNum = 0;
+  const host = {
+    sessionId: "acp-sess-dedup-1",
+    async prompt(input, _cwd, hooks) {
+      callNum += 1;
+      const text = (Array.isArray(input) ? input : []).map((b) => b.text || "").join("");
+      receivedPrompts.push(text);
+      if (callNum === 1) {
+        // Preempted before emitting any assistant text (simulates DSH empty assistant/message on fast steer)
+        return { stopReason: "cancelled" };
+      }
+      hooks?.onEvent?.({ type: "text", text: `ACK:${text}` });
+      return { stopReason: "end_turn" };
+    },
+    async cancel() {},
+    dispose() {}
+  };
+
+  const turnRegistry = new TurnRegistry();
+  const agent = {
+    id: "sess-callback-dedup",
+    session: { id: "sess-callback-dedup", header: { cwd: process.cwd(), agentPreset: "agy" } }
+  };
+  const deps = {
+    director: { hostFor: () => host, routerFor: () => undefined },
+    ctx: { agents: { get: (id) => (id === agent.id ? agent : undefined) } },
+    turnRegistry,
+    config: {}
+  };
+
+  const cb1 = {
+    role: "user",
+    id: "55bba628-cb1",
+    content: [{ type: "text", text: "Background subagent codex-commit-counter finished." }],
+    source: { kind: "subagent-settled", form: "notice", senderSessionId: "child-codex" }
+  };
+  const cb2 = {
+    role: "user",
+    id: "1d8df478-cb2",
+    content: [{ type: "text", text: "Agent ds-commit-counter sent a message: git stats ready." }],
+    source: { kind: "agent-message", form: "relay", senderSessionId: "child-ds" }
+  };
+
+  // Step 1: receives cb1 and is preempted before emitting any assistant block
+  const s1 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: agent.id, signal: new AbortController().signal, messages: [cb1] }, deps)) {
+    s1.push(c);
+  }
+  assert.equal(receivedPrompts.length, 1);
+  assert.equal(receivedPrompts[0], "Background subagent codex-commit-counter finished.");
+
+  // Step 2: DSH omits the empty assistant message and passes [cb1, cb2] together.
+  // Adapter must strip already-delivered cb1 and forward ONLY cb2 to the same ACP session!
+  const s2 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: agent.id, signal: new AbortController().signal, messages: [cb1, cb2] }, deps)) {
+    s2.push(c);
+  }
+  assert.equal(receivedPrompts.length, 2);
+  assert.equal(receivedPrompts[1], "Agent ds-commit-counter sent a message: git stats ready.");
+  assert.ok(!receivedPrompts[1].includes("codex-commit-counter"), "already-delivered cb1 must not be re-bundled with cb2");
+
+  // Sole-message retry still re-sends when there is no new unseen message alongside it
+  const s3 = [];
+  for await (const c of streamTurn({ provider: "agy", sessionId: agent.id, signal: new AbortController().signal, messages: [cb1] }, deps)) {
+    s3.push(c);
+  }
+  assert.equal(receivedPrompts.length, 3);
+  assert.equal(receivedPrompts[2], "Background subagent codex-commit-counter finished.");
 });

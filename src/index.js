@@ -6,10 +6,13 @@
  *   Child sessions are mirrored purely as official v3 descriptor + v1 catalog Session facts.
  */
 
+import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
+
 import { AcpDirector } from "./dsh/director.js";
 import { AcpLlmAdapter } from "./dsh/adapter.js";
 import { BUILTIN_AGENTS, listAgents } from "./dsh/agents.js";
-import { AcpCommandStore, createCommandCacheStore } from "./dsh/commands.js";
+import { AcpCommandStore, createCommandCacheStore, guardNativeCommands } from "./dsh/commands.js";
 import { ModelCatalog, createCatalogCacheStore, formatCatalogFailure, logCatalogFailure, refreshCwd } from "./dsh/models.js";
 import {
   AGENT_PRESET_SETTINGS_NS,
@@ -55,6 +58,40 @@ import {
   destroyProxyAgents,
   migrateGlmApiKey
 } from "./quota/index.js";
+import {
+  QUOTA_COMPAT_PATH,
+  createCompatQuotaRoute,
+  createCompatQuotaService
+} from "./quota/compat-route.js";
+import {
+  CONTINUATION_PATH,
+  createContinuationForkGuard,
+  createContinuationRoute
+} from "./features/continuation-server.js";
+import { bindContinuationCompactionRouting } from "./features/compaction-routing.js";
+import {
+  SUBAGENT_CONFIG_PATH,
+  createAgentConfigRoute
+} from "./features/subagent-config-server.js";
+import {
+  YAML_CONFIG_PATH,
+  createSubagentConfigManager,
+  createYamlConfigRoute
+} from "./features/subagent-yaml-config.js";
+import { createSubagentPolicyRouter } from "./features/subagent-policy-router.js";
+import {
+  buildRoutingSystemAppend,
+  createDshSubagentMcpServer
+} from "./features/dsh-subagent-mcp.js";
+import {
+  SUBAGENTS_PATH,
+  createSubagentsRoute
+} from "./features/subagents-server.js";
+import { bindSteerCallbackRelay } from "./features/steer-relay.js";
+import {
+  WORKER_CLEANUP_PATH,
+  createWorkerCleanupRoute
+} from "./features/worker-cleanup-server.js";
 import {
   TurnRegistry,
   cleanupAcpTurn,
@@ -433,11 +470,184 @@ export function apply(ctx, config = {}) {
   const quotaStore = createQuotaSnapshotStore();
   let agentsServiceRef;
 
+  const compatQuotaService = createCompatQuotaService({
+    snapshotStore: quotaStore,
+    credentialsOf: () => serviceOf(ctx, "credentials"),
+    agentId: "agy"
+  });
+
+  const subagentConfigManager = createSubagentConfigManager({
+    userConfigPath: config.subagentConfigFile,
+    pluginConfig: config,
+    onConfigApplied: (cfg) => {
+      compatQuotaService.setTtlSeconds(cfg?.quota?.agyCacheSeconds);
+    }
+  });
+
+  const subagentPolicyRouter = createSubagentPolicyRouter({
+    configManager: subagentConfigManager,
+    quotaService: compatQuotaService,
+    providerQuota: async (agentId) => {
+      try {
+        return await quotaStore.snapshot(agentId, serviceOf(ctx, "credentials"), false);
+      } catch {
+        return null;
+      }
+    },
+    acpCatalogs: catalogs,
+    pluginConfig: config,
+    modelCatalog: async () => {
+      try {
+        return await serviceOf(ctx, "modelController")?.catalog?.();
+      } catch {
+        return null;
+      }
+    }
+  });
+
+  const dshSubagentMcp = config.enableDshSubagents === false
+    ? undefined
+    : createDshSubagentMcpServer({
+        ctx,
+        router: subagentPolicyRouter,
+        configManager: subagentConfigManager,
+        quotaService: compatQuotaService,
+        acpCatalogs: catalogs,
+        pluginConfig: config
+      });
+
+  const injectedFingerprints = new Map();
+  const resolveContextText = async (cwd) => {
+    if (!dshSubagentMcp || !isAbsolute(cwd ?? "")) return "";
+    let resolvedConfig;
+    try {
+      const resolved = await subagentConfigManager.resolveForWorkspace(cwd, { reload: false, syncNative: true });
+      resolvedConfig = resolved?.config;
+    } catch {}
+    const text = buildRoutingSystemAppend(resolvedConfig);
+    return typeof text === "string" ? text.trim() : "";
+  };
+
+  const withLoopbackNoProxy = (existing) => {
+    const parts = String(existing ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    for (const host of ["127.0.0.1", "localhost"]) {
+      if (!parts.includes(host)) parts.push(host);
+    }
+    return parts.join(",");
+  };
+
+  const guardFork = createContinuationForkGuard({
+    getAgent: (id) => (agentsServiceRef?.get?.(id) ?? serviceOf(ctx, "agents")?.get?.(id)),
+    sessionStore: director.sessionStore
+  });
+
+  const isSubagentChildSession = (sessionId) => {
+    if (!sessionId) return false;
+    const agent = agentsServiceRef?.get?.(sessionId) ?? serviceOf(ctx, "agents")?.get?.(sessionId);
+    const header = agent?.session?.header;
+    if (!header || typeof header !== "object") return false;
+    return header.origin === "subagent" || (Number.isInteger(header.subagentDepth) && header.subagentDepth > 0);
+  };
+
+  director.setSessionHooks({
+    honorFullAccessPermissions: config.honorFullAccessPermissions !== false,
+    beforePrompt: (context) => {
+      if (config.disableForkGuard === true) return;
+      guardFork(context);
+    },
+    prepareSession: async (context) => {
+      if (!dshSubagentMcp || !context?.dshSessionId || !isAbsolute(context?.cwd ?? "")) return undefined;
+      // Never attach dsh-subagents MCP to a delegated subagent child session (prevents ACP recursion).
+      if (isSubagentChildSession(context.dshSessionId)) return undefined;
+      const appendText = await resolveContextText(context.cwd);
+      const issued = await dshSubagentMcp.issueSessionDescriptor(context.dshSessionId, context.cwd);
+      const noProxy = withLoopbackNoProxy(process.env.NO_PROXY ?? process.env.no_proxy);
+      return {
+        env: { NO_PROXY: noProxy, no_proxy: noProxy },
+        mcpServers: [issued.descriptor],
+        release: issued.release,
+        ...(appendText ? { sessionMeta: { antigravity: { systemPrompt: { append: appendText } } } } : {})
+      };
+    },
+    transformPrompt: async (context) => {
+      if (!dshSubagentMcp || !context?.dshSessionId || !isAbsolute(context?.cwd ?? "")) {
+        return context.prompt;
+      }
+      if (isSubagentChildSession(context.dshSessionId)) {
+        return context.prompt;
+      }
+      const text = await resolveContextText(context.cwd);
+      if (!text) return context.prompt;
+      const fingerprint = createHash("sha256").update(text).digest("hex").slice(0, 16);
+      const memKey = `${context.dshSessionId}::${context.agentId}::${context.conversationId ?? ""}`;
+      const persisted = director.sessionStore?.get?.(context.dshSessionId, context.agentId);
+      const lastFp = (persisted && persisted.acpSessionId === context.conversationId ? persisted.contextFingerprint : undefined)
+        ?? injectedFingerprints.get(memKey);
+      if (lastFp === fingerprint) return context.prompt;
+      const prefix = `<dsh_acp_context>\n${text}\n</dsh_acp_context>\n\n`;
+      const nextPrompt = [{ type: "text", text: prefix }, ...context.prompt];
+      return {
+        prompt: nextPrompt,
+        commit: () => {
+          injectedFingerprints.set(memKey, fingerprint);
+          try { director.sessionStore?.setContextFingerprint?.(context.dshSessionId, context.agentId, fingerprint); } catch {}
+        }
+      };
+    }
+  });
+
+  ctx.effect(() => {
+    const offTurnQuota = typeof ctx.on === "function"
+      ? ctx.on("session/event", (session, event) => {
+          if (event?.type !== "turn/end" || !session?.id) return;
+          const agent = (agentsServiceRef ?? serviceOf(ctx, "agents"))?.get?.(session.id);
+          if (!agent) return;
+          const preset = presetOf(agent, serviceOf(ctx, "agentPresets"));
+          if (preset === "agy" || agent.model?.current?.()?.provider === "agy") {
+            compatQuotaService.schedulePostTurnRefresh();
+          }
+        }, { global: true })
+      : undefined;
+    const offSteerRelay = bindSteerCallbackRelay(ctx, { turnRegistry, config });
+    const offCompactionRoute = bindContinuationCompactionRouting(ctx, config);
+    const isAcpAgent = (agent) => {
+      if (!agent) return false;
+      const preset = presetOf(agent, serviceOf(ctx, "agentPresets"));
+      if (isAcpPreset(preset, config)) return true;
+      try { return isAcpPreset(agent.model?.current?.()?.provider, config); } catch { return false; }
+    };
+    let offNativeCommands = guardNativeCommands(ctx, { isAcpAgent });
+    const ensureCommandsGuard = () => {
+      const stop = guardNativeCommands(ctx, { isAcpAgent });
+      if (stop && stop !== offNativeCommands) {
+        const prev = offNativeCommands;
+        offNativeCommands = () => {
+          try { stop(); } catch {}
+          try { prev?.(); } catch {}
+        };
+      }
+    };
+    const offReadyGuard = typeof ctx.on === "function" ? ctx.on("ready", ensureCommandsGuard) : undefined;
+    return async () => {
+      try { offTurnQuota?.(); } catch {}
+      try { offSteerRelay?.(); } catch {}
+      try { offCompactionRoute?.(); } catch {}
+      try { offReadyGuard?.(); } catch {}
+      try { offNativeCommands?.(); } catch {}
+      compatQuotaService.dispose();
+      injectedFingerprints.clear();
+      if (dshSubagentMcp) {
+        try { await dshSubagentMcp.dispose(); } catch {}
+      }
+    };
+  }, "dsh-acp-client: sa01 parity lifecycle");
+
   ctx.effect(() => () => {
     if (director.onCatalog === onCatalog) director.onCatalog = undefined;
     if (director.onContextWindow === onContextWindow) director.onContextWindow = undefined;
     if (director.onAvailableCommands === onAvailableCommands) director.onAvailableCommands = undefined;
     if (director.onStartupTiming === onStartupTiming) director.onStartupTiming = undefined;
+    director.setSessionHooks({ beforePrompt: undefined, prepareSession: undefined, transformPrompt: undefined });
     if (updater && updater.catalogs === catalogs) updater.catalogs = undefined;
     for (const cat of catalogs.values()) { try { cat.dispose(); } catch {} }
     try { void catalogCache.flush(); } catch {}
@@ -515,6 +725,49 @@ export function apply(ctx, config = {}) {
           kind: "exact",
           path: UPDATES_APPLY_PATH,
           handler: createUpdatesApplyRoute(webCtx, updater)
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: QUOTA_COMPAT_PATH,
+          auth: "required",
+          handler: createCompatQuotaRoute(webCtx, compatQuotaService, { config })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: CONTINUATION_PATH,
+          auth: "required",
+          handler: createContinuationRoute(webCtx, { binding: { director, catalogs }, config })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: SUBAGENTS_PATH,
+          auth: "required",
+          handler: createSubagentsRoute(webCtx, {
+            director,
+            config,
+            getSessionController: () => serviceOf(webCtx, "sessionController") ?? serviceOf(ctx, "sessionController")
+          })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: SUBAGENT_CONFIG_PATH,
+          auth: "required",
+          handler: createAgentConfigRoute(webCtx, { config })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: YAML_CONFIG_PATH,
+          auth: "required",
+          handler: createYamlConfigRoute(webCtx, subagentConfigManager, {
+            config,
+            routerSnapshot: () => subagentPolicyRouter.snapshot()
+          })
+        }),
+        webCtx.webServer.register({
+          kind: "exact",
+          path: WORKER_CLEANUP_PATH,
+          auth: "required",
+          handler: createWorkerCleanupRoute(webCtx, { director, quotaService: compatQuotaService, config })
         })
       ];
       return () => {

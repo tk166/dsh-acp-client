@@ -228,23 +228,46 @@ export function createSessionStore({ path } = {}) {
         cwd: typeof entry.cwd === "string" ? entry.cwd : "",
         agentId: typeof entry.agentId === "string" ? entry.agentId : "",
         startFresh: entry.startFresh === true,
+        ...(typeof entry.contextFingerprint === "string" && entry.contextFingerprint !== ""
+          ? { contextFingerprint: entry.contextFingerprint }
+          : {}),
         updatedAt: entry.updatedAt
       };
     },
-    save(dshSessionId, agentId, { acpSessionId, cwd } = {}) {
+    save(dshSessionId, agentId, { acpSessionId, cwd, contextFingerprint } = {}) {
       const id = trimmed(acpSessionId);
       if (id === "") return;
       withStoreLock(file, () => {
         const loaded = loadAll({ fresh: true });
         if (!loaded.ok) return;
         const all = { ...loaded.data };
-        all[storeKey(dshSessionId, agentId)] = {
+        const key = storeKey(dshSessionId, agentId);
+        const prev = all[key] && typeof all[key] === "object" ? all[key] : undefined;
+        const keepFp = contextFingerprint !== undefined
+          ? (typeof contextFingerprint === "string" ? contextFingerprint : "")
+          : (prev && prev.acpSessionId === id && typeof prev.contextFingerprint === "string" ? prev.contextFingerprint : "");
+        all[key] = {
           acpSessionId: id,
           cwd: typeof cwd === "string" ? cwd : "",
           agentId: typeof agentId === "string" ? agentId : "",
           startFresh: false,
+          ...(keepFp !== "" ? { contextFingerprint: keepFp } : {}),
           updatedAt: Date.now()
         };
+        saveAll(prune(all));
+      });
+    },
+    setContextFingerprint(dshSessionId, agentId, fingerprint) {
+      const fp = typeof fingerprint === "string" ? fingerprint.trim() : "";
+      if (fp === "") return;
+      withStoreLock(file, () => {
+        const loaded = loadAll({ fresh: true });
+        if (!loaded.ok) return;
+        const all = { ...loaded.data };
+        const key = storeKey(dshSessionId, agentId);
+        const prev = all[key] && typeof all[key] === "object" ? all[key] : undefined;
+        if (!prev || trimmed(prev.acpSessionId) === "") return;
+        all[key] = { ...prev, contextFingerprint: fp, updatedAt: Date.now() };
         saveAll(prune(all));
       });
     },

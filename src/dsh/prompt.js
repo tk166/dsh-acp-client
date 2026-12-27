@@ -75,12 +75,20 @@ function mergeAdjacentText(blocks) {
   return out;
 }
 
+const PROMPT_SOURCE_KINDS = new Set([
+  "user",
+  "retry",
+  "agent-message",
+  "subagent-settled",
+  "schedule"
+]);
+
 export function isHarnessSnapshot(message) {
   if (!message || typeof message !== "object") return false;
   const source = message.source;
   if (source && typeof source === "object") {
     const kind = source.kind;
-    if (kind === "user" || kind === "retry" || kind === "agent-message") return false;
+    if (typeof kind === "string" && PROMPT_SOURCE_KINDS.has(kind)) return false;
     if (typeof kind === "string" && kind !== "") return true;
   }
   const t = messageText(message.content).trim();
@@ -121,7 +129,7 @@ export function userTurnKey(messages) {
   return parts.reverse().join("\x1e");
 }
 
-export function userTurnContent(messages) {
+function trailingUserMessages(messages) {
   const list = Array.isArray(messages) ? messages : [];
   const trailing = [];
   for (let i = list.length - 1; i >= 0; i--) {
@@ -129,10 +137,28 @@ export function userTurnContent(messages) {
     if (!m || typeof m !== "object") continue;
     if (m.role === "system" || m.role === "developer") continue;
     if (m.role === "assistant" || m.role === "tool") break;
-    if (m.role === "user" && !isHarnessSnapshot(m)) trailing.push(blocksFromContent(m.content));
+    if (m.role === "user" && !isHarnessSnapshot(m)) trailing.push(m);
+  }
+  return trailing.reverse();
+}
+
+export function userTurnMessageIds(messages) {
+  const out = [];
+  for (const m of trailingUserMessages(messages)) {
+    if (typeof m.id === "string" && m.id !== "") out.push(m.id);
+  }
+  return out;
+}
+
+export function userTurnContent(messages, { excludeIds } = {}) {
+  let trailing = trailingUserMessages(messages);
+  if (excludeIds && typeof excludeIds.has === "function" && excludeIds.size > 0 && trailing.length > 1) {
+    const unseen = trailing.filter((m) => !(typeof m.id === "string" && m.id !== "" && excludeIds.has(m.id)));
+    if (unseen.length > 0) trailing = unseen;
   }
   const joined = [];
-  for (const blocks of trailing.reverse()) {
+  for (const m of trailing) {
+    const blocks = blocksFromContent(m.content);
     if (blocks.length === 0) continue;
     if (joined.length > 0) joined.push({ type: "text", text: "\n\n" });
     joined.push(...blocks);

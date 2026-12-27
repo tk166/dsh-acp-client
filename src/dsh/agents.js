@@ -117,6 +117,13 @@ export function listAgents(config = {}) {
       executableEnv: null
     });
   }
+  const only = Array.isArray(config && config.onlyAgents)
+    ? config.onlyAgents.map((item) => trimmed(item)).filter(Boolean)
+    : [];
+  if (only.length > 0) {
+    const allowed = new Set(only);
+    return result.filter((a) => allowed.has(a.id));
+  }
   return result;
 }
 

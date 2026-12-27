@@ -16,7 +16,7 @@ import {
 } from "../src/quota/index.js";
 import { glmWindow, readGlmApiKey } from "../src/quota/providers/glm.js";
 import { parseGrokBilling } from "../src/quota/providers/grok.js";
-import { parseChatgptUsage } from "../src/quota/providers/codex.js";
+import { loadCodex, parseChatgptUsage, parseCodexCliAuthDocument } from "../src/quota/providers/codex.js";
 import { loadClaude, parseClaudeUsage, parseClaudeCredentialDocument } from "../src/quota/providers/claude.js";
 import { kimiCredentialCandidates, loadKimi, parseKimiUsage } from "../src/quota/providers/kimi.js";
 import { loadMiniMax, parseMiniMaxAuthDocument, parseMiniMaxRemains } from "../src/quota/providers/minimax.js";
@@ -482,4 +482,50 @@ test("presets route returns only healthy mounted presets from the host registry"
   );
   assert.equal(body.available, false);
   assert.deepEqual(body.presets, []);
+});
+
+test("loadCodex falls back to native ~/.codex/auth.json when DSH credential store has no openai-codex grant", async () => {
+  const dir = tempDir();
+  const authPath = join(dir, "auth.json");
+  const makeJwt = (payload) => `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+  const futureExp = Math.floor((Date.now() + 3600_000) / 1000);
+  const access = makeJwt({
+    exp: futureExp,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct-cli-1" }
+  });
+  writeJson(authPath, {
+    auth_mode: "chatgpt",
+    tokens: { access_token: access, refresh_token: "ref-cli-1", account_id: "acct-cli-1" }
+  });
+  const parsed = parseCodexCliAuthDocument(readFileSync(authPath, "utf8"));
+  assert.equal(parsed.accountId, "acct-cli-1");
+  assert.equal(parsed.access, access);
+
+  let seenHeaders;
+  const fetcher = async (url, init) => {
+    seenHeaders = init.headers;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => ({
+        plan_type: "plus",
+        rate_limit: {
+          primary_window: { used_percent: 15, reset_at: futureExp, limit_window_seconds: 18000 },
+          secondary_window: { used_percent: 5, reset_at: futureExp + 86400, limit_window_seconds: 604800 }
+        }
+      })
+    };
+  };
+  try {
+    const emptyCreds = { readRecord: async () => undefined, modifyRecord: async () => {} };
+    const result = await loadCodex(emptyCreds, { cliAuthPath: authPath, fetcher });
+    assert.equal(result.status, "ok");
+    assert.equal(result.plan, "plus");
+    assert.deepEqual(result.windows.map((w) => [w.kind, w.remainingPercent]), [["5h", 85], ["week", 95]]);
+    assert.equal(seenHeaders.Authorization, `Bearer ${access}`);
+    assert.equal(seenHeaders["chatgpt-account-id"], "acct-cli-1");
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
 });

@@ -399,3 +399,54 @@ export class AcpCommandStore {
     }
   }
 }
+
+const NATIVE_COMMAND_GUARD = Symbol.for("dsh-acp-client.native-command-guard");
+
+/**
+ * Guard host slash commands while an ACP agent is active so native ACP slash
+ * commands are not intercepted by DSH host commands, while still allowing
+ * `/permission ...` and `/session-read ...` to execute locally on the host.
+ */
+export function guardNativeCommands(ctx, { isAcpAgent } = {}) {
+  const commands = (() => {
+    try {
+      return typeof ctx?.get === "function" ? ctx.get("commands") : ctx?.commands;
+    } catch {
+      return undefined;
+    }
+  })();
+  if (!commands || typeof commands.execute !== "function" || commands[NATIVE_COMMAND_GUARD]) {
+    return () => {};
+  }
+  if (typeof isAcpAgent !== "function") return () => {};
+
+  const original = commands.execute;
+  const own = Object.getOwnPropertyDescriptor(commands, "execute");
+  let stopped = false;
+
+  const execute = function (agent, ...args) {
+    const raw = typeof args[0] === "string" ? args[0] : "";
+    const permissionChange = raw === "/permission read-only"
+      || raw === "/permission workspace-write"
+      || raw === "/permission danger-full-access";
+    const sessionRead = /^\/session-read(?=$|[\t\n\r ])/u.test(raw);
+    if (!stopped && isAcpAgent(agent) && !permissionChange && !sessionRead) {
+      return Promise.resolve(undefined);
+    }
+    return original.call(this, agent, ...args);
+  };
+
+  commands.execute = execute;
+  commands[NATIVE_COMMAND_GUARD] = execute;
+
+  return () => {
+    stopped = true;
+    if (Object.getOwnPropertyDescriptor(commands, "execute")?.value === execute || commands.execute === execute) {
+      if (own) Object.defineProperty(commands, "execute", own);
+      else delete commands.execute;
+    }
+    if (Object.getOwnPropertyDescriptor(commands, NATIVE_COMMAND_GUARD)?.value === execute || commands[NATIVE_COMMAND_GUARD] === execute) {
+      delete commands[NATIVE_COMMAND_GUARD];
+    }
+  };
+}

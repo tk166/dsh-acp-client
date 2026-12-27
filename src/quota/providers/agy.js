@@ -145,6 +145,7 @@ export function run(command, args, options = {}) {
       child = execFile(command, args, {
         maxBuffer: 1024 * 1024,
         env: agySubprocessEnv(process.env),
+        windowsHide: true,
         ...execOptions,
         timeout: 0,
       }, (error, stdout) => {
@@ -180,6 +181,9 @@ export function agyCandidates(env = process.env, home = homedir()) {
   const override = typeof env[BIN_ENV] === "string" ? env[BIN_ENV].trim() : "";
   if (override !== "") list.push(override);
   list.push("agy", join(home, ".local/bin", "agy"), join(home, ".local/bin", "agy.real"));
+  if (process.platform === "win32" && typeof env.LOCALAPPDATA === "string" && env.LOCALAPPDATA.trim() !== "") {
+    list.push(join(env.LOCALAPPDATA.trim(), "agy", "bin", "agy.exe"));
+  }
   return [...new Set(list)];
 }
 
@@ -492,7 +496,8 @@ async function loadFromHttp(fetcher, now = () => Date.now()) {
   let credential = selectCredential(stored, cachedCredential);
   if (credential === undefined) {
     cachedCredential = undefined;
-    return { status: "signed-out" };
+    // On non-macOS platforms there is no macOS Keychain; fall through to the local `agy` CLI.
+    return process.platform === "darwin" ? { status: "signed-out" } : { status: "no-http-credential" };
   }
   if (credential === stored && cachedCredential !== undefined && cachedCredential !== stored) {
     cachedCredential = undefined;
@@ -656,12 +661,16 @@ function withCachedGeminiWindows(windows, nowMs) {
 export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader = loadFromCli, force = false) {
   const startedAt = now();
   const startVersion = cliVersion;
-  if (!force && cachedCliFresh(startedAt, CLI_FRESH_RETURN_MS)) {
+  const hasHttpEnvToken = typeof process.env[ACCESS_TOKEN_ENV] === "string" && process.env[ACCESS_TOKEN_ENV].trim() !== "";
+  const cliOnlyPlatform = process.platform !== "darwin" && !hasHttpEnvToken;
+  if (!force && cachedCliFresh(startedAt, cliOnlyPlatform ? CLI_CACHE_MS : CLI_FRESH_RETURN_MS)) {
     return cachedCli.value;
   }
   const needCli = force || cliInflight !== undefined || !cachedCliFresh(startedAt, CLI_CACHE_MS);
   const cliPromise = needCli ? startCliRefresh(now, cliLoader, force) : Promise.resolve(undefined);
-  const fast = await loadFastHttp(fetcher, now, cliInflight !== undefined && !force);
+  const fast = cliOnlyPlatform
+    ? { status: "no-http-credential" }
+    : await loadFastHttp(fetcher, now, cliInflight !== undefined && !force);
   if (fast !== undefined && fast.status === "signed-out") {
     cliEpoch++;
     cliInflight = undefined;
@@ -689,6 +698,17 @@ export async function loadAgy(fetcher = fetch, now = () => Date.now(), cliLoader
   const cliReason = cliLastError && typeof cliLastError.message === "string" && cliLastError.message !== ""
     ? cliLastError.message
     : undefined;
+  if (fast !== undefined && fast.status === "no-http-credential") {
+    if (cliLastError && isMissingBinaryError(cliLastError)) {
+      return { status: "signed-out" };
+    }
+    if (cliReason !== undefined && /sign[\s-]*in|login|unauth|not logged in|credential/i.test(cliReason)) {
+      return { status: "signed-out" };
+    }
+    return cliReason !== undefined
+      ? { status: "error", message: cliReason }
+      : { status: "signed-out" };
+  }
   if (fast !== undefined && fast.status === "error") {
     const base = fast.message || "quota unavailable";
     return {

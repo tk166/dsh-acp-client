@@ -25,7 +25,9 @@ function withTempDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "dsh-acp-p0p1-"));
   return Promise.resolve()
     .then(() => fn(dir))
-    .finally(() => rmSync(dir, { recursive: true, force: true }));
+    .finally(() => {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 50 }); } catch {}
+    });
 }
 
 function makeRes() {

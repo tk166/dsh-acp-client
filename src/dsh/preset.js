@@ -16,7 +16,7 @@ function providerMap(config = {}) {
   return Object.fromEntries(listAgents(config).map((a) => [a.id, a.provider]));
 }
 
-function isAcpProvider(provider, config = {}) {
+export function isAcpProvider(provider, config = {}) {
   return typeof provider === "string" && Object.hasOwn(providerMap(config), provider);
 }
 

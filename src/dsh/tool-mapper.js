@@ -565,6 +565,32 @@ export function mapToolResult(entry, mappedCall) {
   if (path !== "" && (path.startsWith("/") || /^[A-Za-z]:[/\\]/.test(path))) meta.path = path;
   if (diffs.length > 0) meta.diffs = diffs;
 
+  if (isObject(entry && entry.permissionReceipt)) {
+    const receipt = entry.permissionReceipt;
+    if (receipt.outcome === "allowed" || receipt.outcome === "rejected" || receipt.outcome === "cancelled") {
+      meta.acpPermission = {
+        outcome: receipt.outcome,
+        ...(receipt.agentOutcome !== undefined ? { agentOutcome: receipt.agentOutcome } : {}),
+        ...(receipt.source !== undefined ? { source: receipt.source } : {})
+      };
+    }
+  }
+
+  const explicitNativeName = trimmed(entry && (entry.nativeName || (isObject(entry.acpNative) ? entry.acpNative.name : "")));
+  if (explicitNativeName !== "") {
+    const nativeCallId = trimmed(mappedCall && mappedCall.id)
+      || trimmed(entry && (entry.callId || (isObject(entry.acpNative) ? entry.acpNative.callId : "")));
+    const rawArgs = mappedCall && mappedCall.arguments !== undefined
+      ? mappedCall.arguments
+      : (entry && entry.rawInput !== undefined ? entry.rawInput : undefined);
+    const summary = summarizeNativeCall(explicitNativeName, rawArgs);
+    meta.acpNative = {
+      name: explicitNativeName,
+      ...(nativeCallId !== "" ? { callId: nativeCallId } : {}),
+      ...(summary !== "" ? { summary } : {})
+    };
+  }
+
   // Link subagent tool card to its mirrored DSH child session (read-only subagentchat).
   // DSH 0.3 `subagentDetails()` requires `meta.kind === "activation"` with `name` or `subagentId`.
   const subagentId = trimmed(entry && entry.subagentId);
@@ -580,4 +606,76 @@ export function mapToolResult(entry, mappedCall) {
 
   if (Object.keys(meta).length > 0) result.meta = meta;
   return result;
+}
+
+function compactSummaryLine(value, limit = 120) {
+  if (typeof value !== "string") return "";
+  const single = value
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/((?:["']?)(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)(?:["']?)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}&]+)/gi, "$1[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (single === "") return "";
+  return single.length > limit ? `${single.slice(0, limit - 1)}…` : single;
+}
+
+function firstArgField(obj, keys) {
+  if (!isObject(obj)) return "";
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return "";
+}
+
+export function summarizeNativeCall(name, rawArguments) {
+  const safeName = trimmed(name) || "native";
+  let native;
+  try {
+    native = typeof rawArguments === "string"
+      ? JSON.parse(rawArguments)
+      : (isObject(rawArguments) ? rawArguments : undefined);
+  } catch {
+    native = undefined;
+  }
+  const lower = safeName.toLowerCase();
+  const filePath = firstArgField(native, ["file_path", "filePath", "filepath", "path", "Path", "target_file", "file"]);
+  if (/^(?:bash|shell|sh|zsh|exec|execute|run_command|terminal|command|pwsh|powershell)$/.test(lower)) {
+    const cmd = compactSummaryLine(
+      firstArgField(native, ["command", "CommandLine", "cmd", "script"]) || firstArgField(native, ["description", "toolSummary"]),
+      110
+    );
+    return cmd ? `${safeName} · ${cmd}` : safeName;
+  }
+  if (/^(?:read|read_file|view_file|cat|open_file)$/.test(lower)) {
+    const offset = Number.isInteger(native?.offset) ? native.offset : (Number.isInteger(native?.StartLine) ? native.StartLine : undefined);
+    const limit = Number.isInteger(native?.limit) ? native.limit : undefined;
+    const endLine = Number.isInteger(native?.EndLine) ? native.EndLine : undefined;
+    const range = limit !== undefined && limit > 0
+      ? ` (${offset ?? 1}-${(offset ?? 1) + limit - 1})`
+      : (offset !== undefined && endLine !== undefined
+          ? ` (${offset}-${endLine})`
+          : (offset !== undefined ? ` (L${offset}+)` : ""));
+    const p = compactSummaryLine(filePath, 96);
+    return p ? `${safeName} · ${p}${range}` : safeName;
+  }
+  if (/^(?:edit|edit_file|str_replace|str_replace_editor|replace_file_content|multi_replace_file_content|patch|apply_patch|write|write_file|write_to_file|create_file)$/.test(lower)) {
+    const p = compactSummaryLine(filePath, 100);
+    return p ? `${safeName} · ${p}` : safeName;
+  }
+  if (/^(?:grep|grep_search|ripgrep|rg|search_content|find_in_files|codebase_search|glob|find_files|find_by_name|list_files|list_dir|ls)$/.test(lower)) {
+    const pat = compactSummaryLine(firstArgField(native, ["pattern", "glob", "query", "Query", "Pattern"]), 72);
+    const where = filePath ? ` in ${compactSummaryLine(filePath, 40)}` : "";
+    return pat ? `${safeName} · ${pat}${where}` : (filePath ? `${safeName} · ${compactSummaryLine(filePath, 100)}` : safeName);
+  }
+  if (/^(?:web_search|search_web|google_search|web_fetch|fetch_url|read_url|browse)$/.test(lower)) {
+    const q = compactSummaryLine(firstArgField(native, ["query", "q", "url", "uri", "href"]), 100);
+    return q ? `${safeName} · ${q}` : safeName;
+  }
+  const detail = compactSummaryLine(firstArgField(native, [
+    "command", "file_path", "path", "description", "query", "url",
+    "role", "Role", "typeName", "TypeName", "preferredAgent",
+    "target", "action", "Action", "task", "title", "name"
+  ]), 100);
+  return detail ? `${safeName} · ${detail}` : safeName;
 }

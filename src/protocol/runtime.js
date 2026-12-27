@@ -14,6 +14,9 @@
  */
 
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { whichSync } from "../dsh/agents.js";
 
 import { deferred, isObject, redact, sleep, textOf, trimmed } from "../util.js";
 import { FrameDecoder, MAX_FRAME_BYTES, StderrRing } from "./framing.js";
@@ -90,6 +93,51 @@ export {
   initializeParams
 };
 
+function quoteWinArg(value) {
+  const s = String(value ?? "");
+  if (s === "") return '""';
+  if (!/[\s"&|<>^()%!]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function resolveWindowsNpmScript(cmdPath) {
+  try {
+    const dir = dirname(cmdPath);
+    const base = cmdPath.slice(dir.length).replace(/^[/\\]+/, "").toLowerCase();
+    if (base === "npx.cmd") {
+      const npxCli = join(dir, "node_modules", "npm", "bin", "npx-cli.js");
+      if (existsSync(npxCli)) return npxCli;
+    }
+    const text = readFileSync(cmdPath, "utf8");
+    const match = /"%dp0%\\([^"\r\n]+\.(?:js|mjs|cjs))"/i.exec(text)
+      ?? /"%~dp0\\([^"\r\n]+\.(?:js|mjs|cjs))"/i.exec(text);
+    if (match) {
+      const candidate = resolve(dir, match[1]);
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {}
+  return undefined;
+}
+
+function resolveSpawnSpec(command, args, env) {
+  if (process.platform !== "win32") return { file: command, args, extraOptions: {} };
+  const resolved = whichSync(command, env) || command;
+  if (!/\.(cmd|bat)$/i.test(resolved)) {
+    return { file: resolved, args, extraOptions: {} };
+  }
+  const script = resolveWindowsNpmScript(resolved);
+  if (script) {
+    return { file: process.execPath, args: [script, ...args], extraOptions: {} };
+  }
+  const comspec = env.ComSpec || env.COMSPEC || "cmd.exe";
+  const line = [quoteWinArg(resolved), ...args.map(quoteWinArg)].join(" ");
+  return {
+    file: comspec,
+    args: ["/d", "/s", "/c", `"${line}"`],
+    extraOptions: { windowsVerbatimArguments: true }
+  };
+}
+
 export class AcpSessionRuntime {
   constructor(config = {}, hooks = {}) {
     const resolved = resolveRuntimeConfig(config);
@@ -121,6 +169,15 @@ export class AcpSessionRuntime {
     this.pendingUpdates = new PendingSessionUpdates();
     this.replayCompleted = new Set();
     this.mcpServers = Array.isArray(config.mcpServers) ? config.mcpServers.slice() : [];
+    this.prepareSession = typeof hooks.prepareSession === "function" ? hooks.prepareSession : undefined;
+    this.honorFullAccessPermissions = Boolean(
+      hooks.honorFullAccessPermissions !== undefined ? hooks.honorFullAccessPermissions : config.honorFullAccessPermissions
+    );
+    this._preparing = false;
+    this._sessionRelease = null;
+    this._preparedEnv = null;
+    this._preparedMcpServers = null;
+    this._preparedSessionMeta = null;
     this.onTermination = typeof hooks.onTermination === "function" ? hooks.onTermination : undefined;
 
     this.currentModelId = "";
@@ -842,6 +899,27 @@ export class AcpSessionRuntime {
       if (this.busy && !this.exited) throw new WorkspaceError("busy", "a turn is already in progress");
       this.#killChild();
     }
+    this.#releasePreparedSession();
+    if (this.prepareSession) {
+      this._preparing = true;
+      try {
+        const prepared = await this.prepareSession({
+          dshSessionId: this.dshSessionId,
+          agentId: this.agentId,
+          cwd: workspace,
+          signal
+        });
+        throwIfSuperseded();
+        if (isObject(prepared)) {
+          if (isObject(prepared.env)) this._preparedEnv = prepared.env;
+          if (Array.isArray(prepared.mcpServers)) this._preparedMcpServers = prepared.mcpServers.slice();
+          if (isObject(prepared.sessionMeta)) this._preparedSessionMeta = prepared.sessionMeta;
+          if (typeof prepared.release === "function") this._sessionRelease = prepared.release;
+        }
+      } finally {
+        this._preparing = false;
+      }
+    }
     await this.#spawn(workspace);
     throwIfSuperseded();
 
@@ -887,10 +965,13 @@ export class AcpSessionRuntime {
       try {
         const method = this.sessionResumeMethod === "session/resume" ? "session/resume" : "session/load";
         const sessionStartedAt = Date.now();
+        const effectiveMcpServers = this.#effectiveMcpServers();
+        const sessionMeta = this._preparedSessionMeta;
         const loaded = await this.#request(method, {
           sessionId: saved.acpSessionId,
           cwd: workspace,
-          mcpServers: this.mcpServers
+          mcpServers: effectiveMcpServers,
+          ...(sessionMeta ? { _meta: sessionMeta } : {})
         }, INIT_TIMEOUT_MS);
         const sessionMs = Date.now() - sessionStartedAt;
         throwIfSuperseded();
@@ -958,7 +1039,13 @@ export class AcpSessionRuntime {
     let createSessionMs = 0;
     try {
       const createStartedAt = Date.now();
-      created = await this.#request("session/new", { cwd: workspace, mcpServers: this.mcpServers }, INIT_TIMEOUT_MS);
+      const effectiveMcpServers = this.#effectiveMcpServers();
+      const sessionMeta = this._preparedSessionMeta;
+      created = await this.#request("session/new", {
+        cwd: workspace,
+        mcpServers: effectiveMcpServers,
+        ...(sessionMeta ? { _meta: sessionMeta } : {})
+      }, INIT_TIMEOUT_MS);
       createSessionMs = Date.now() - createStartedAt;
     } catch (err) {
       this.pendingUpdates.finish(createReqId);
@@ -1379,15 +1466,17 @@ export class AcpSessionRuntime {
 
   async #spawn(workspace) {
     if (this.disposed) throw new WorkspaceError("disposed", "disposed");
-    const env = agentEnv(process.env, this.env);
+    const env = agentEnv(process.env, { ...this.env, ...(this._preparedEnv || {}) });
+    const spec = resolveSpawnSpec(this.command, this.args, env);
     let child;
     try {
-      child = spawn(this.command, this.args, {
+      child = spawn(spec.file, spec.args, {
         cwd: workspace,
         env,
         stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32",
-        windowsHide: true
+        windowsHide: true,
+        ...spec.extraOptions
       });
     } catch (err) {
       throw new Error(explainAgentError(err, this.command, this.loginName));
@@ -1896,7 +1985,30 @@ export class AcpSessionRuntime {
     try { child.kill(sig); } catch {}
   }
 
+  #effectiveMcpServers() {
+    if (!Array.isArray(this._preparedMcpServers) || this._preparedMcpServers.length === 0) {
+      return this.mcpServers;
+    }
+    return [...this.mcpServers, ...this._preparedMcpServers];
+  }
+
+  #releasePreparedSession() {
+    const release = this._sessionRelease;
+    this._sessionRelease = null;
+    this._preparedEnv = null;
+    this._preparedMcpServers = null;
+    this._preparedSessionMeta = null;
+    if (typeof release === "function") {
+      try { release(); } catch {}
+    }
+  }
+
+  hasActiveSubagents() {
+    return this.childSessions.size > 0;
+  }
+
   #killChild({ immediate = false } = {}) {
+    this.#releasePreparedSession();
     this._spawnGen += 1;
     if (this._clearExitFallback) {
       try { this._clearExitFallback(); } catch {}
