@@ -108,10 +108,13 @@ export function createWorkerCleanupRoute(ctx, { director, quotaService, config =
 
     const agents = serviceOf(ctx, "agents");
     const agent = agents?.get?.(sessionId);
+    let activeAgentId = "";
     if (agent) {
       const preset = presetOf(agent, serviceOf(ctx, "agentPresets"));
       const modelProvider = (() => { try { return agent.model?.current?.()?.provider; } catch { return ""; } })();
-      if (!isAcpPreset(preset, config) && !isAcpProvider(modelProvider, config)) {
+      if (isAcpPreset(preset, config)) activeAgentId = preset;
+      else if (isAcpProvider(modelProvider, config)) activeAgentId = modelProvider;
+      else {
         json(res, 409, { ok: false, error: "not-acp" });
         return;
       }
@@ -121,7 +124,11 @@ export function createWorkerCleanupRoute(ctx, { director, quotaService, config =
     let quota;
     if (quotaService && typeof quotaService.getQuota === "function") {
       try {
-        quota = await quotaService.getQuota({ force: true, bypassThrottle: true });
+        quota = await quotaService.getQuota({
+          ...(activeAgentId ? { agentId: activeAgentId } : {}),
+          force: true,
+          bypassThrottle: true
+        });
       } catch {}
     }
 

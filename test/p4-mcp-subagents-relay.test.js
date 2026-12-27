@@ -376,5 +376,5 @@ test("worker cleanup skips busy hosts, disposes idle hosts, and refreshes quota"
   });
   await handler(call.req, call.res, call.peer);
   assert.equal(call.result().status, 200);
-  assert.deepEqual(quotaCalls, [{ force: true, bypassThrottle: true }]);
+  assert.deepEqual(quotaCalls, [{ agentId: "agy", force: true, bypassThrottle: true }]);
 });

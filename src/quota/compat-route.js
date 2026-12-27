@@ -10,7 +10,7 @@
  *   view consumed by `subagent-policy-router` and the controls panel UI.
  */
 
-import { isAcpPreset, presetOf } from "../dsh/preset.js";
+import { isAcpPreset, isAcpProvider, presetOf } from "../dsh/preset.js";
 import { checkTrust, json } from "../dsh/routes.js";
 import { serviceOf } from "../util.js";
 
@@ -50,9 +50,10 @@ function normalizeWindowBucket(win, idx) {
 
 /**
  * Convert a 0.5.2 SnapshotStore result (`{ value, fetchedAt, refreshError }`)
- * into sa01's normalized quota snapshot structure.
+ * into sa01's normalized quota snapshot structure (works for AGY, Codex, Claude,
+ * CodeBuddy, Grok, Kimi, GLM, MiniMax, and Qwen).
  */
-export function normalizeProviderQuotaSnapshot(result, fetchedAtFallback = Date.now()) {
+export function normalizeProviderQuotaSnapshot(result, fetchedAtFallback = Date.now(), providerId = "agy") {
   const value = result && typeof result === "object" && Object.hasOwn(result, "value")
     ? result.value
     : result;
@@ -61,12 +62,18 @@ export function normalizeProviderQuotaSnapshot(result, fetchedAtFallback = Date.
     : fetchedAtFallback;
   const refreshErr = typeof result?.refreshError === "string" && result.refreshError ? result.refreshError : null;
 
-  if (!value || typeof value !== "object" || value.status === "error") {
-    const errMsg = (value && typeof value.message === "string" && value.message) || refreshErr || null;
+  if (!value || typeof value !== "object" || value.status === "error" || value.status === "signed-out" || value.status === "no-key") {
+    const statusErr = value?.status === "signed-out"
+      ? "当前账号未登录"
+      : (value?.status === "no-key" ? "未配置 API Key" : null);
+    const errMsg = (value && typeof value.message === "string" && value.message) || statusErr || refreshErr || null;
     return {
+      provider: providerId,
+      status: value?.status || "error",
       available: false,
       fetchedAt: null,
       stale: false,
+      windows: { fiveHour: null, weekly: null },
       gemini: { fiveHour: null, weekly: null },
       groups: [],
       summaryText: "",
@@ -89,21 +96,44 @@ export function normalizeProviderQuotaSnapshot(result, fetchedAtFallback = Date.
   });
 
   const groups = [...byGroup.values()];
-  const geminiGroup = groups.find((g) => /gemini/i.test(g.name))
-    ?? groups.find((g) => g.buckets.some((b) => /gemini/i.test(b.id)))
-    ?? groups[0];
-  const fiveHour = geminiGroup?.buckets.find((b) => b.window === "5h" || b.id === "gemini-5h") ?? null;
-  const weekly = geminiGroup?.buckets.find((b) => b.window === "weekly" || b.id === "gemini-weekly") ?? null;
+  const primaryGroup = providerId === "agy"
+    ? (groups.find((g) => /gemini/i.test(g.name))
+      ?? groups.find((g) => g.buckets.some((b) => /gemini/i.test(b.id)))
+      ?? groups[0])
+    : groups[0];
+  const fiveHour = primaryGroup?.buckets.find((b) => b.window === "5h" || b.id === "gemini-5h") ?? null;
+  const weekly = primaryGroup?.buckets.find((b) => b.window === "weekly" || b.id === "gemini-weekly") ?? null;
+  const otherBuckets = primaryGroup?.buckets.filter((b) => b !== fiveHour && b !== weekly) ?? [];
+  const credits = value.credits && typeof value.credits === "object" && typeof value.credits.total === "number"
+    ? value.credits
+    : null;
+  const usage = value.usage && typeof value.usage === "object" && typeof value.usage.monthTokens === "number"
+    ? value.usage
+    : null;
+
   const summaryParts = [];
   if (fiveHour) summaryParts.push(`5h ${fiveHour.remainingIntPct}%`);
   if (weekly) summaryParts.push(`周 ${weekly.remainingIntPct}%`);
+  if (!summaryParts.length && otherBuckets.length > 0) {
+    const first = otherBuckets[0];
+    summaryParts.push(`${first.window || "额度"} ${first.remainingIntPct}%`);
+  }
+  if (!summaryParts.length && credits) summaryParts.push(`积分 ${Math.round(credits.total)}`);
+  if (!summaryParts.length && usage) summaryParts.push(`本月 ${usage.monthTokens} tok`);
+
+  const hasData = Boolean(fiveHour || weekly || otherBuckets.length > 0 || credits || usage || groups.length > 0);
 
   return {
-    available: Boolean(fiveHour || weekly || groups.length > 0),
+    provider: providerId,
+    status: "ok",
+    available: hasData,
     fetchedAt,
     stale: Boolean(refreshErr) || value.partial === true,
     partial: value.partial === true,
+    windows: { fiveHour, weekly, extra: otherBuckets },
     gemini: { fiveHour, weekly },
+    ...(credits ? { credits } : {}),
+    ...(usage ? { usage } : {}),
     groups,
     summaryText: summaryParts.join(" · "),
     description: typeof value.plan === "string" ? value.plan : "",
@@ -114,20 +144,31 @@ export function normalizeProviderQuotaSnapshot(result, fetchedAtFallback = Date.
 export function createCompatQuotaService({
   snapshotStore,
   credentialsOf,
-  agentId = "agy",
+  agentId: defaultAgentId = "agy",
   ttlMs = DEFAULT_TTL_MS,
   minManualRefreshMs = DEFAULT_MANUAL_MIN_MS,
   postTurnDebounceMs = DEFAULT_POST_TURN_DEBOUNCE_MS,
   now = () => Date.now()
 } = {}) {
   let effectiveTtlMs = Math.max(MIN_TTL_MS, Number.isFinite(ttlMs) ? Math.floor(ttlMs) : DEFAULT_TTL_MS);
-  let snapshot = null;
-  let inFlight = null;
-  let lastError = null;
-  let lastAttemptAt = 0;
-  let postTurnTimer = null;
   let disposed = false;
+  const byAgent = new Map();
   const listeners = new Set();
+
+  function keyOf(targetAgentId) {
+    const raw = typeof targetAgentId === "string" ? targetAgentId.trim() : "";
+    return raw || defaultAgentId;
+  }
+
+  function stateFor(targetAgentId) {
+    const key = keyOf(targetAgentId);
+    let st = byAgent.get(key);
+    if (!st) {
+      st = { agentId: key, snapshot: null, inFlight: null, lastError: null, lastAttemptAt: 0, postTurnTimer: null };
+      byAgent.set(key, st);
+    }
+    return st;
+  }
 
   function setTtlSeconds(seconds) {
     if (typeof seconds === "number" && Number.isFinite(seconds)) {
@@ -135,39 +176,44 @@ export function createCompatQuotaService({
     }
   }
 
-  function currentSnapshot() {
-    if (!snapshot) {
+  function currentSnapshot(targetAgentId = defaultAgentId) {
+    const st = stateFor(targetAgentId);
+    if (!st.snapshot) {
       return {
+        provider: st.agentId,
         available: false,
         fetchedAt: null,
         stale: false,
+        windows: { fiveHour: null, weekly: null },
         gemini: { fiveHour: null, weekly: null },
         groups: [],
         summaryText: "",
-        error: lastError
+        error: st.lastError
       };
     }
-    const ageMs = Math.max(0, now() - (snapshot.fetchedAt || now()));
+    const ageMs = Math.max(0, now() - (st.snapshot.fetchedAt || now()));
     return {
-      ...snapshot,
+      ...st.snapshot,
+      provider: st.agentId,
       ageMs,
-      stale: Boolean(snapshot.stale || ageMs > effectiveTtlMs),
-      error: lastError ?? snapshot.error ?? null
+      stale: Boolean(st.snapshot.stale || ageMs > effectiveTtlMs),
+      error: st.lastError ?? st.snapshot.error ?? null
     };
   }
 
-  function emitChange() {
-    const view = currentSnapshot();
+  function emitChange(targetAgentId) {
+    const view = currentSnapshot(targetAgentId);
     for (const fn of listeners) {
       try { fn(view); } catch {}
     }
   }
 
-  async function fetchFresh(force = false) {
-    if (disposed) return currentSnapshot();
-    if (inFlight) return inFlight;
-    lastAttemptAt = now();
-    inFlight = (async () => {
+  async function fetchFresh(targetAgentId = defaultAgentId, force = false) {
+    const st = stateFor(targetAgentId);
+    if (disposed) return currentSnapshot(st.agentId);
+    if (st.inFlight) return st.inFlight;
+    st.lastAttemptAt = now();
+    st.inFlight = (async () => {
       try {
         const readFn = snapshotStore && typeof snapshotStore.snapshot === "function"
           ? snapshotStore.snapshot.bind(snapshotStore)
@@ -176,51 +222,53 @@ export function createCompatQuotaService({
           throw new Error("Quota snapshot store is unavailable");
         }
         const credentials = typeof credentialsOf === "function" ? credentialsOf() : undefined;
-        const raw = await readFn(agentId, credentials, force);
-        const normalized = normalizeProviderQuotaSnapshot(raw, now());
+        const raw = await readFn(st.agentId, credentials, force);
+        const normalized = normalizeProviderQuotaSnapshot(raw, now(), st.agentId);
         if (normalized.available) {
-          snapshot = normalized;
-          lastError = normalized.error;
+          st.snapshot = normalized;
+          st.lastError = normalized.error;
         } else {
-          lastError = normalized.error || "Quota unavailable";
-          if (snapshot) snapshot = { ...snapshot, stale: true };
+          st.lastError = normalized.error || "Quota unavailable";
+          if (st.snapshot) st.snapshot = { ...st.snapshot, stale: true };
         }
       } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        if (snapshot) snapshot = { ...snapshot, stale: true };
+        st.lastError = err instanceof Error ? err.message : String(err);
+        if (st.snapshot) st.snapshot = { ...st.snapshot, stale: true };
       } finally {
-        inFlight = null;
-        emitChange();
+        st.inFlight = null;
+        emitChange(st.agentId);
       }
-      return currentSnapshot();
+      return currentSnapshot(st.agentId);
     })();
-    return inFlight;
+    return st.inFlight;
   }
 
-  async function getQuota({ force = false, bypassThrottle = false } = {}) {
-    if (disposed) return currentSnapshot();
-    if (inFlight) return inFlight;
+  async function getQuota({ agentId = defaultAgentId, force = false, bypassThrottle = false } = {}) {
+    const st = stateFor(agentId);
+    if (disposed) return currentSnapshot(st.agentId);
+    if (st.inFlight) return st.inFlight;
     const t = now();
-    if (snapshot && !force && !snapshot.partial && t - (snapshot.fetchedAt || 0) < effectiveTtlMs) {
-      return currentSnapshot();
+    if (st.snapshot && !force && !st.snapshot.partial && t - (st.snapshot.fetchedAt || 0) < effectiveTtlMs) {
+      return currentSnapshot(st.agentId);
     }
-    if (force && snapshot && !bypassThrottle && t - lastAttemptAt < minManualRefreshMs) {
-      return currentSnapshot();
+    if (force && st.snapshot && !bypassThrottle && t - st.lastAttemptAt < minManualRefreshMs) {
+      return currentSnapshot(st.agentId);
     }
-    if (!force && !snapshot && lastAttemptAt > 0 && t - lastAttemptAt < minManualRefreshMs) {
-      return currentSnapshot();
+    if (!force && !st.snapshot && st.lastAttemptAt > 0 && t - st.lastAttemptAt < minManualRefreshMs) {
+      return currentSnapshot(st.agentId);
     }
-    return fetchFresh(force);
+    return fetchFresh(st.agentId, force);
   }
 
-  function schedulePostTurnRefresh() {
+  function schedulePostTurnRefresh(targetAgentId = defaultAgentId) {
     if (disposed) return;
-    if (postTurnTimer) clearTimeout(postTurnTimer);
-    postTurnTimer = setTimeout(() => {
-      postTurnTimer = null;
-      if (!disposed) void fetchFresh(false);
+    const st = stateFor(targetAgentId);
+    if (st.postTurnTimer) clearTimeout(st.postTurnTimer);
+    st.postTurnTimer = setTimeout(() => {
+      st.postTurnTimer = null;
+      if (!disposed) void fetchFresh(st.agentId, false);
     }, postTurnDebounceMs);
-    if (typeof postTurnTimer.unref === "function") postTurnTimer.unref();
+    if (typeof st.postTurnTimer.unref === "function") st.postTurnTimer.unref();
   }
 
   function onChange(fn) {
@@ -230,9 +278,11 @@ export function createCompatQuotaService({
 
   function dispose() {
     disposed = true;
-    if (postTurnTimer) {
-      clearTimeout(postTurnTimer);
-      postTurnTimer = null;
+    for (const st of byAgent.values()) {
+      if (st.postTurnTimer) {
+        clearTimeout(st.postTurnTimer);
+        st.postTurnTimer = null;
+      }
     }
     listeners.clear();
   }
@@ -250,11 +300,12 @@ export function createCompatQuotaRoute(ctx, quotaService, options = {}) {
     }
     let id;
     let force = false;
+    let requestedAgent = "";
     try {
       const url = new URL(req.url, "http://localhost");
       const query = url.searchParams;
       for (const key of query.keys()) {
-        if (key !== "sessionId" && key !== "refresh") throw new Error("unexpected query");
+        if (key !== "sessionId" && key !== "refresh" && key !== "agent") throw new Error("unexpected query");
       }
       if (query.getAll("sessionId").length !== 1) throw new Error("missing sessionId");
       id = query.get("sessionId");
@@ -262,6 +313,11 @@ export function createCompatQuotaRoute(ctx, quotaService, options = {}) {
       const refresh = query.get("refresh");
       if (refresh !== null && !["0", "1", "true", "false"].includes(refresh)) throw new Error("invalid refresh");
       force = refresh === "1" || refresh === "true";
+      const agentParam = query.get("agent");
+      if (agentParam !== null) {
+        if (!/^[a-z0-9_-]{1,64}$/i.test(agentParam)) throw new Error("invalid agent");
+        requestedAgent = agentParam.trim().toLowerCase();
+      }
     } catch {
       json(res, 400, { ok: false, error: "invalid-request" });
       return;
@@ -269,17 +325,23 @@ export function createCompatQuotaRoute(ctx, quotaService, options = {}) {
 
     const agents = serviceOf(ctx, "agents");
     const agent = agents?.get?.(id);
+    let targetAgentId = "";
     if (agent) {
       const preset = presetOf(agent, serviceOf(ctx, "agentPresets"));
       const modelProvider = (() => { try { return agent.model?.current?.()?.provider; } catch { return ""; } })();
-      const isAcp = isAcpPreset(preset, config) || isAcpPreset(modelProvider, config);
-      if (!isAcp) {
+      if (isAcpPreset(preset, config)) targetAgentId = preset;
+      else if (isAcpProvider(modelProvider, config)) targetAgentId = modelProvider;
+      else {
         json(res, 409, { ok: false, error: "not-acp" });
         return;
       }
+    } else if (requestedAgent && isAcpPreset(requestedAgent, config)) {
+      targetAgentId = requestedAgent;
+    } else {
+      targetAgentId = "agy";
     }
 
-    const quota = await quotaService.getQuota({ force });
-    json(res, 200, { ok: true, sessionId: id, quota });
+    const quota = await quotaService.getQuota({ agentId: targetAgentId, force });
+    json(res, 200, { ok: true, sessionId: id, agentId: targetAgentId, quota });
   };
 }

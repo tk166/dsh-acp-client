@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { createSnapshotStore } from "../src/quota/index.js";
 import {
+  createCompatQuotaRoute,
   createCompatQuotaService,
   normalizeProviderQuotaSnapshot
 } from "../src/quota/compat-route.js";
@@ -215,4 +216,79 @@ routing:
     assert.equal(lowPick.selected.key, "ds-fallback");
     assert.equal(lowPick.selected.kind, "dsh");
   });
+});
+
+test("compat quota service & route isolate per-provider quotas (Codex window shows Codex quota, AGY shows AGY)", async () => {
+  const realStore = createSnapshotStore(async (providerId) => {
+    if (providerId === "codex") {
+      return {
+        status: "ok",
+        plan: "plus",
+        windows: [
+          { kind: "5h", remainingPercent: 92, resetsAtMs: Date.parse("2026-12-28T03:00:00Z") },
+          { kind: "week", remainingPercent: 88, resetsAtMs: Date.parse("2027-01-03T03:00:00Z") }
+        ]
+      };
+    }
+    return {
+      status: "ok",
+      windows: [
+        { kind: "5h", group: "Gemini", remainingPercent: 55, resetsAtMs: Date.parse("2026-12-28T02:00:00Z") },
+        { kind: "week", group: "Gemini", remainingPercent: 64, resetsAtMs: Date.parse("2026-12-31T02:00:00Z") }
+      ]
+    };
+  });
+  const svc = createCompatQuotaService({ snapshotStore: realStore, ttlMs: 60_000 });
+  const ctx = {
+    agents: {
+      get: (id) => {
+        if (id === "sess-codex") return { id, session: { header: { agentPreset: "codex" } } };
+        if (id === "sess-agy") return { id, session: { header: { agentPreset: "agy" } } };
+        return undefined;
+      }
+    }
+  };
+  const handler = createCompatQuotaRoute(ctx, svc, {});
+
+  const callRoute = async (url) => {
+    let status;
+    let body;
+    const req = {
+      method: "GET",
+      url,
+      headers: { host: "127.0.0.1:3000", origin: "http://127.0.0.1:3000", "sec-fetch-site": "same-origin" },
+      socket: { remoteAddress: "127.0.0.1" }
+    };
+    const res = {
+      writeHead(code) { status = code; },
+      end(chunk) { body = JSON.parse(chunk); }
+    };
+    await handler(req, res, { remoteAddress: "127.0.0.1" });
+    return { status, body };
+  };
+
+  try {
+    const codexRes = await callRoute("/plugins/dsh-acp-client/quota?sessionId=sess-codex");
+    assert.equal(codexRes.status, 200);
+    assert.equal(codexRes.body.agentId, "codex");
+    assert.equal(codexRes.body.quota.provider, "codex");
+    assert.equal(codexRes.body.quota.windows.fiveHour.remainingPct, 92);
+    assert.equal(codexRes.body.quota.windows.weekly.remainingPct, 88);
+    assert.equal(codexRes.body.quota.description, "plus");
+
+    const agyRes = await callRoute("/plugins/dsh-acp-client/quota?sessionId=sess-agy");
+    assert.equal(agyRes.status, 200);
+    assert.equal(agyRes.body.agentId, "agy");
+    assert.equal(agyRes.body.quota.provider, "agy");
+    assert.equal(agyRes.body.quota.windows.fiveHour.remainingPct, 55);
+    assert.equal(agyRes.body.quota.windows.weekly.remainingPct, 64);
+
+    // Unloaded session with explicit ?agent=codex query param also resolves Codex quota
+    const queryCodexRes = await callRoute("/plugins/dsh-acp-client/quota?sessionId=cold-session&agent=codex");
+    assert.equal(queryCodexRes.status, 200);
+    assert.equal(queryCodexRes.body.agentId, "codex");
+    assert.equal(queryCodexRes.body.quota.windows.fiveHour.remainingPct, 92);
+  } finally {
+    svc.dispose();
+  }
 });

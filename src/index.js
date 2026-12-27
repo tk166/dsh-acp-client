@@ -603,8 +603,10 @@ export function apply(ctx, config = {}) {
           const agent = (agentsServiceRef ?? serviceOf(ctx, "agents"))?.get?.(session.id);
           if (!agent) return;
           const preset = presetOf(agent, serviceOf(ctx, "agentPresets"));
-          if (preset === "agy" || agent.model?.current?.()?.provider === "agy") {
-            compatQuotaService.schedulePostTurnRefresh();
+          const modelProvider = (() => { try { return agent.model?.current?.()?.provider; } catch { return ""; } })();
+          const activeAcp = isAcpPreset(preset, config) ? preset : (isAcpPreset(modelProvider, config) ? modelProvider : "");
+          if (activeAcp) {
+            compatQuotaService.schedulePostTurnRefresh(activeAcp);
           }
         }, { global: true })
       : undefined;

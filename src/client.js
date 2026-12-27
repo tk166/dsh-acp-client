@@ -4013,15 +4013,39 @@ window.__ModuleLoader__.load({
 
     function saFormatQuotaBadge(quota) {
       if (!quota || quota.available !== true) return { text: "", tone: "neutral", available: false };
-      const five = quota.gemini?.fiveHour;
-      const week = quota.gemini?.weekly;
+      const buckets = quota.windows ?? quota.gemini;
+      const five = buckets?.fiveHour;
+      const week = buckets?.weekly;
       const parts = [];
       if (five && typeof five.remainingIntPct === "number") parts.push(`5h ${five.remainingIntPct}%`);
       if (week && typeof week.remainingIntPct === "number") parts.push(`周 ${week.remainingIntPct}%`);
+      if (!parts.length && Array.isArray(buckets?.extra) && buckets.extra.length > 0) {
+        const first = buckets.extra[0];
+        if (first && typeof first.remainingIntPct === "number") {
+          parts.push(`${first.window || "额度"} ${first.remainingIntPct}%`);
+        }
+      }
+      if (!parts.length && quota.credits && typeof quota.credits.total === "number") {
+        return { text: `积分 ${Math.round(quota.credits.total)}`, tone: "ok", available: true };
+      }
+      if (!parts.length && quota.usage && typeof quota.usage.monthTokens === "number") {
+        return { text: quota.summaryText || `本月 ${quota.usage.monthTokens}`, tone: "ok", available: true };
+      }
       if (!parts.length) return { text: "", tone: "neutral", available: false };
-      const minPct = Math.min(...[five?.remainingPct, week?.remainingPct].filter((v) => typeof v === "number"));
+      const pctValues = [five?.remainingPct, week?.remainingPct, ...(buckets?.extra ?? []).map((b) => b?.remainingPct)]
+        .filter((v) => typeof v === "number");
+      const minPct = pctValues.length ? Math.min(...pctValues) : 100;
       const tone = minPct < 10 ? "danger" : (minPct < 20 ? "warn" : "ok");
       return { text: parts.join(" · "), tone, available: true, fiveHourPct: five?.remainingPct ?? null, weeklyPct: week?.remainingPct ?? null };
+    }
+
+    function saResolveAcpProviderForSession(sessions, id) {
+      const preset = saPresetOfSession(sessions, id);
+      if (typeof isAcpProviderId === "function" && isAcpProviderId(preset)) return preset;
+      const provider = saModelOfSession(sessions, id)?.provider;
+      if (typeof isAcpProviderId === "function" && isAcpProviderId(provider)) return provider;
+      if (preset === "agy" || provider === "agy") return "agy";
+      return "";
     }
 
     function bindSaQuotaClient(ctx, container, options = {}) {
@@ -4038,10 +4062,11 @@ window.__ModuleLoader__.load({
 
       const section = el("section");
       section.className = "agy-section agy-quota-section";
-      section.setAttribute("aria-label", "AGY 额度与进程清理");
+      section.setAttribute("aria-label", "ACP 额度与进程清理");
       const header = el("div");
       header.className = "agy-top";
-      header.append(el("h3", "额度与后台进程"));
+      const heading = el("h3", "额度与后台进程");
+      header.append(heading);
       const actions = el("div");
       actions.className = "agy-actions";
       const cleanupBtn = el("button", "清理空闲进程");
@@ -4059,6 +4084,7 @@ window.__ModuleLoader__.load({
       container.append(section);
 
       let active = "";
+      let activeProvider = "";
       let epoch = 0;
       let pending = false;
       let cleaning = false;
@@ -4068,7 +4094,7 @@ window.__ModuleLoader__.load({
       let lastFetch = 0;
       let lastQuota = null;
 
-      const current = (id, stamp) => !disposed && selected() === id && active === id && epoch === stamp;
+      const current = (id, provider, stamp) => !disposed && selected() === id && active === id && activeProvider === provider && epoch === stamp;
       const syncButtons = () => {
         if (disposed) return;
         refreshBtn.disabled = pending || cleaning;
@@ -4081,16 +4107,23 @@ window.__ModuleLoader__.load({
         const badge = saFormatQuotaBadge(quota);
         options.onSummary?.(badge);
         if (!quota?.available) {
-          status.textContent = quota?.error ? `额度暂不可用：${quota.error}` : "当前账号未返回 5h / 周额度信息。";
+          status.textContent = quota?.error ? `额度暂不可用：${quota.error}` : "当前账号未返回额度信息。";
           return;
         }
-        const five = quota.gemini?.fiveHour;
-        const week = quota.gemini?.weekly;
-        if (five || week) {
+        const buckets = quota.windows ?? quota.gemini;
+        const five = buckets?.fiveHour;
+        const week = buckets?.weekly;
+        const extra = Array.isArray(buckets?.extra) ? buckets.extra : [];
+        const cards = [];
+        if (five) cards.push(["5 小时额度", five]);
+        if (week) cards.push(["周额度", week]);
+        for (const item of extra) {
+          if (item) cards.push([item.name || item.window || "周期额度", item]);
+        }
+        if (cards.length > 0) {
           const grid = el("div");
           grid.className = "agy-quota-grid";
-          for (const [label, bucket] of [["5 小时额度", five], ["周额度", week]]) {
-            if (!bucket) continue;
+          for (const [label, bucket] of cards) {
             const card = el("div");
             card.className = "agy-child";
             const pct = typeof bucket.remainingPct === "number" ? `${bucket.remainingPct.toFixed(1)}%` : "未知";
@@ -4104,15 +4137,21 @@ window.__ModuleLoader__.load({
             grid.append(card);
           }
           body.append(grid);
+        } else if (quota.credits && typeof quota.credits.total === "number") {
+          const card = el("div");
+          card.className = "agy-child";
+          card.append(el("strong", `剩余积分：${Math.round(quota.credits.total)}`));
+          body.append(card);
         } else if (quota.summaryText) {
           const pre = el("pre", quota.summaryText);
           pre.className = "agy-native-log";
           body.append(pre);
         }
+        const planTag = quota.description ? ` · ${quota.description}` : "";
         const updated = quota.fetchedAt
           ? new Date(quota.fetchedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
           : "";
-        status.textContent = `${updated ? `更新于 ${updated}` : "已更新"}${quota.stale ? "（缓存）" : ""}${quota.error ? ` · 上次刷新失败：${quota.error}` : ""}`;
+        status.textContent = `${updated ? `更新于 ${updated}` : "已更新"}${planTag}${quota.stale ? "（缓存）" : ""}${quota.error ? ` · 上次刷新失败：${quota.error}` : ""}`;
       }
 
       async function fetchQuota(force = false) {
@@ -4121,22 +4160,24 @@ window.__ModuleLoader__.load({
         pending = true;
         lastFetch = Date.now();
         const id = active;
+        const provider = activeProvider;
         const stamp = epoch;
         const controller = new AbortController();
         abort = controller;
         syncButtons();
         try {
-          const url = `${SA_QUOTA_PATH}?sessionId=${encodeURIComponent(id)}${force ? "&refresh=1" : ""}`;
+          const agentQs = provider ? `&agent=${encodeURIComponent(provider)}` : "";
+          const url = `${SA_QUOTA_PATH}?sessionId=${encodeURIComponent(id)}${agentQs}${force ? "&refresh=1" : ""}`;
           const signal = typeof AbortSignal.any === "function"
             ? AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)])
             : controller.signal;
           const response = await fetcher(url, { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" }, signal });
           const result = await response.json();
-          if (!current(id, stamp)) return;
+          if (!current(id, provider, stamp)) return;
           if (!response.ok || result?.ok !== true || result.sessionId !== id) throw new Error(result?.error ?? `HTTP ${response.status}`);
           render(result.quota);
         } catch (error) {
-          if (current(id, stamp)) {
+          if (current(id, provider, stamp)) {
             status.textContent = `额度读取失败：${error.message}`;
             if (!lastQuota) options.onSummary?.({ text: "", tone: "neutral", available: false });
           }
@@ -4156,6 +4197,7 @@ window.__ModuleLoader__.load({
         abort = undefined;
         pending = false;
         const id = active;
+        const provider = activeProvider;
         const stamp = epoch;
         const controller = new AbortController();
         cleanupAbort = controller;
@@ -4174,7 +4216,7 @@ window.__ModuleLoader__.load({
             signal
           });
           const result = await response.json();
-          if (!current(id, stamp)) return;
+          if (!current(id, provider, stamp)) return;
           if (!response.ok || result?.ok !== true || result.sessionId !== id) throw new Error(result?.error ?? `HTTP ${response.status}`);
           if (result.quota) {
             lastFetch = Date.now();
@@ -4182,7 +4224,7 @@ window.__ModuleLoader__.load({
           }
           status.textContent = saFormatCleanupStatus(result);
         } catch (error) {
-          if (current(id, stamp)) {
+          if (current(id, provider, stamp)) {
             status.textContent = `清理会话进程失败：${error.message}`;
           }
         } finally {
@@ -4199,9 +4241,10 @@ window.__ModuleLoader__.load({
 
       function tick() {
         const id = selected();
-        const next = typeof id === "string" && saIsAcpSession(sessions(), id) ? id : "";
+        const provider = typeof id === "string" ? saResolveAcpProviderForSession(sessions(), id) : "";
+        const next = provider ? id : "";
         section.hidden = !next;
-        if (next !== active) {
+        if (next !== active || provider !== activeProvider) {
           epoch += 1;
           abort?.abort();
           abort = undefined;
@@ -4210,9 +4253,15 @@ window.__ModuleLoader__.load({
           cleanupAbort = undefined;
           cleaning = false;
           active = next;
+          activeProvider = provider;
           lastFetch = 0;
+          lastQuota = null;
+          body.replaceChildren();
+          status.textContent = next ? "等待读取额度…" : "";
+          const tag = provider ? String(provider).toUpperCase() : "ACP";
+          heading.textContent = `${tag} 额度与后台进程`;
           syncButtons();
-          if (!next) options.onSummary?.({ text: "", tone: "neutral", available: false });
+          options.onSummary?.({ text: "", tone: "neutral", available: false });
         }
         if (next) void fetchQuota(false);
       }

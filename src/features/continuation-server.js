@@ -287,7 +287,7 @@ async function choicesOf(ctx, options) {
 
 async function ensureReceiptDir(directory, create = true) {
   try {
-    return await ensureSafeDir(directory, { create, label: "继续操作私有记录目录" });
+    return await ensureSafeDir(directory, { create, strictMode: true, label: "继续操作私有记录目录" });
   } catch (err) {
     if (!create && err?.code === "ENOENT") return undefined;
     throw fail(503, "receipt-directory", "继续操作的私有记录目录不可用。");
@@ -297,7 +297,7 @@ async function ensureReceiptDir(directory, create = true) {
 async function readReceipt(filePath, withMeta = false) {
   let read;
   try {
-    read = await readSafeFile(filePath, { maxBytes: MAX_RECEIPT_BYTES, label: "继续操作记录" });
+    read = await readSafeFile(filePath, { maxBytes: MAX_RECEIPT_BYTES, strictMode: true, label: "继续操作记录" });
   } catch (err) {
     if (err?.code === "ENOENT") throw err;
     throw fail(503, "receipt-invalid", "继续操作记录不可用。");

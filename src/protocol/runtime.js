@@ -1982,6 +1982,16 @@ export class AcpSessionRuntime {
     if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
       try { process.kill(-child.pid, sig); return; } catch {}
     }
+    if (process.platform === "win32" && sig === "SIGKILL" && typeof child.pid === "number" && child.pid > 0) {
+      try {
+        const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          windowsHide: true
+        });
+        killer.on("error", () => {});
+        killer.unref?.();
+      } catch {}
+    }
     try { child.kill(sig); } catch {}
   }
 

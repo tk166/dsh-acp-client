@@ -30,13 +30,17 @@ export function isWithinRoot(rootPath, candidatePath) {
   return target.startsWith(prefix);
 }
 
-function assertPosixOwnershipAndMode(info, label = "路径") {
+function assertPosixOwnershipAndMode(info, label = "路径", { strictMode = false } = {}) {
   if (IS_WIN) return;
   if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
     throw Object.assign(new Error(`${label}必须由当前用户持有`), { code: "EACCES" });
   }
-  if ((info.mode & 0o022) !== 0) {
-    throw Object.assign(new Error(`${label}权限不安全（不允许同组或其他用户写入）`), { code: "EACCES" });
+  const forbiddenMask = strictMode ? 0o022 : 0o002;
+  if ((info.mode & forbiddenMask) !== 0) {
+    throw Object.assign(
+      new Error(strictMode ? `${label}权限不安全（不允许同组或其他用户写入）` : `${label}权限不安全（不允许其他用户写入）`),
+      { code: "EACCES" }
+    );
   }
 }
 
@@ -65,7 +69,7 @@ async function renameWithRetry(src, dest, maxRetries = 6) {
  * Ensure a standalone directory exists (optionally creating it) and passes
  * symlink & POSIX ownership/mode checks.
  */
-export async function ensureSafeDir(dirPath, { create = true, mode = 0o700, label = "目录" } = {}) {
+export async function ensureSafeDir(dirPath, { create = true, mode = 0o700, label = "目录", strictMode = false } = {}) {
   if (typeof dirPath !== "string" || !isAbsolute(dirPath)) {
     throw new Error(`${label}路径必须为绝对路径`);
   }
@@ -79,7 +83,7 @@ export async function ensureSafeDir(dirPath, { create = true, mode = 0o700, labe
   if (!info.isDirectory()) {
     throw Object.assign(new Error(`${label}不是有效目录`), { code: "ENOTDIR" });
   }
-  assertPosixOwnershipAndMode(info, label);
+  assertPosixOwnershipAndMode(info, label, { strictMode });
   return realpath(dirPath);
 }
 
@@ -87,7 +91,7 @@ export async function ensureSafeDir(dirPath, { create = true, mode = 0o700, labe
  * Safely traverse nested subdirectory `segments` under `rootDir` without
  * following symlinks or escaping `rootDir`. Works on Windows, Linux, and macOS.
  */
-export async function openSafeDir(rootDir, segments = [], { create = false, mode = 0o700, label = "配置目录" } = {}) {
+export async function openSafeDir(rootDir, segments = [], { create = false, mode = 0o700, label = "配置目录", strictMode = false } = {}) {
   if (typeof rootDir !== "string" || !isAbsolute(rootDir)) {
     throw new Error("Workspace unavailable");
   }
@@ -128,7 +132,7 @@ export async function openSafeDir(rootDir, segments = [], { create = false, mode
         if (!info.isDirectory()) {
           throw Object.assign(new Error(`${label}不是有效目录`), { code: "ENOTDIR" });
         }
-        assertPosixOwnershipAndMode(info, label);
+        assertPosixOwnershipAndMode(info, label, { strictMode });
         const resolved = await realpath(target);
         if (!isWithinRoot(rootReal, resolved)) {
           throw Object.assign(new Error(`${label}越界`), { code: "ELOOP" });
@@ -173,6 +177,7 @@ export async function readSafeFile(filePath, {
   maxBytes = 64 * 1024,
   requireSingleLink = true,
   checkOwner = true,
+  strictMode = false,
   rootDir = undefined,
   label = "文件"
 } = {}) {
@@ -198,7 +203,7 @@ export async function readSafeFile(filePath, {
       throw Object.assign(new Error(`${label}不能有硬链接`), { code: "EINVAL" });
     }
     if (checkOwner) {
-      assertPosixOwnershipAndMode(info, label);
+      assertPosixOwnershipAndMode(info, label, { strictMode });
     }
     if (info.size > maxBytes) {
       throw Object.assign(new Error(`${label}超过大小上限 (${maxBytes} bytes)`), { code: "EFBIG" });

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -88,5 +88,24 @@ test("readSafeFile rejects symlinks when OS permits symlink creation", async () 
         (err) => err && err.code === "ELOOP"
       );
     }
+  });
+});
+
+test("POSIX mode checks allow umask 0002 (0664) by default, reject world-writable (0666), and enforce 0600 under strictMode", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX file permission mode bits do not apply on Windows");
+    return;
+  }
+  await withTempDir(async (root) => {
+    const cfg = join(root, "subagents.yaml");
+    await writeFile(cfg, "version: 1\n", "utf8");
+    await chmod(cfg, 0o664);
+    const ok = await readSafeFile(cfg);
+    assert.equal(ok.text, "version: 1\n");
+
+    await assert.rejects(() => readSafeFile(cfg, { strictMode: true }), (err) => err && err.code === "EACCES");
+
+    await chmod(cfg, 0o666);
+    await assert.rejects(() => readSafeFile(cfg), (err) => err && err.code === "EACCES");
   });
 });
