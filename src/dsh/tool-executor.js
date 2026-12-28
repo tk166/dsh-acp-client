@@ -494,6 +494,7 @@ export function createAcpToolRegistry({ agent, turnRegistry, agentPresets, confi
       const concluded = Boolean(turn && turn.settled && !turn.hasPendingOutput() && !turn.endError && !aborted);
       if (concluded && exec && typeof exec.concludeTurn === "function" && !concludedTurns.has(turn)) {
         concludedTurns.add(turn);
+        if (typeof turn.commitTurnSuccess === "function") turn.commitTurnSuccess();
         exec.concludeTurn();
       }
 

@@ -18,7 +18,8 @@ export const DEFAULT_ARGS = Object.freeze(["--acp"]);
 export const DEFAULT_PERMISSION_TIMEOUT_MS = 0;
 
 export const MAX_WRITE_BUFFER = 16 * 1024 * 1024;
-export const INIT_TIMEOUT_MS = 20_000;
+export const INIT_TIMEOUT_MS = 60_000;
+export const SESSION_RESTORE_TIMEOUT_MS = 120_000;
 export const CANCEL_WAIT_MS = 2_000;
 export const CANCEL_ACK_GRACE_MS = 2_500;
 export const CODEBUDDY_POST_CANCEL_SETTLE_MS = 650;

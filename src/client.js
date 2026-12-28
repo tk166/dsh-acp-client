@@ -3458,10 +3458,8 @@ window.__ModuleLoader__.load({
         { name: "conversation.hero.options", id: "acp-quota-hero", order: 10 },
         AcpQuotaHeroChips
       )));
-      stops.push(slots.inject("conversation.session.header.utilities", () => slots.register(
-        { name: "conversation.session.header.utilities", id: "acp-update-badge", order: -10 },
-        AcpUpdateHeaderChip
-      )));
+      // Custom sa01 fork: top-right `acp-update-badge` header chip intentionally disabled
+      // to prevent accidental one-click overwrites of the custom plugin build.
 
       if (ctx && typeof ctx.effect === "function") {
         ctx.effect(() => () => {
@@ -4595,8 +4593,9 @@ window.__ModuleLoader__.load({
         }
 
         const routing = data.config?.routing ?? {};
-        const routeLine = ["low", "medium", "high"].map((k) => `${k}: ${(routing[k] ?? []).join(" → ") || "无"}`).join(" | ");
-        const routeP = el("p", `复杂度排序：${routeLine}`);
+        const routeKeys = ["low", "medium", "high", ...Object.keys(routing).filter((k) => !["low", "medium", "high"].includes(k))];
+        const routeLine = routeKeys.map((k) => `${k}: ${(routing[k] ?? []).join(" → ") || "无"}`).join(" | ");
+        const routeP = el("p", `路由排序：${routeLine}`);
         routeP.className = "agy-muted";
         content.append(routeP);
 
@@ -4691,7 +4690,11 @@ window.__ModuleLoader__.load({
       dsh_schedule_create: "创建定时/定期任务",
       dsh_schedule_list: "列出定时/定期任务",
       dsh_schedule_view: "查看定时/定期任务",
-      dsh_schedule_edit: "编辑定时/定期任务"
+      dsh_schedule_edit: "编辑定时/定期任务",
+      team_task_create: "创建共享任务",
+      team_task_list: "查看共享任务板",
+      team_task_get: "读取共享任务详情",
+      team_task_update: "更新共享任务"
     });
 
     function saFirstString(obj, keys) {

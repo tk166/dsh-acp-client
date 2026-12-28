@@ -9,6 +9,7 @@
 import { isAcpProvider } from "../dsh/preset.js";
 
 const QUOTA_OR_RATE_RE = /\b(?:rate[\s_-]?limit|too[\s_-]+many[\s_-]+requests|429|insufficient[\s_-]+(?:quota|balance|credits?)|(?:quota|usage[\s_-]+limit)[\s_-]+(?:exceeded|exhausted|reached)|exceed(?:ed|s)?[\s_-]+(?:(?:your|the)[\s_-]+)?(?:current[\s_-]+)?quota)\b/i;
+const TRANSIENT_TIMEOUT_RE = /\b(?:request[\s_-]+timed[\s_-]+out|timed[\s_-]+out|timeout|etimedout|econnreset|socket[\s_-]+hang[\s_-]+up|upstream[\s_-]+(?:timeout|error)|bad[\s_-]+gateway|service[\s_-]+unavailable|gateway[\s_-]+timeout|http[\s_-]+50[234]|stream[\s_-]+stalled)\b/i;
 
 export function isQuotaOrRateLimitError(input) {
   if (!input) return false;
@@ -20,6 +21,22 @@ export function isQuotaOrRateLimitError(input) {
       .filter((v) => typeof v === "string" && v.trim())
       .join(" ");
     return QUOTA_OR_RATE_RE.test(text);
+  }
+  return false;
+}
+
+export function isTransientTimeoutOrUpstreamError(input) {
+  if (!input) return false;
+  if (typeof input === "string") return TRANSIENT_TIMEOUT_RE.test(input);
+  if (typeof input === "object") {
+    const code = typeof input.code === "string" ? input.code : "";
+    if (/^(?:TIMEOUT|ETIMEDOUT|ECONNRESET|UPSTREAM_TIMEOUT|GATEWAY_TIMEOUT|SERVICE_UNAVAILABLE|BAD_GATEWAY)$/i.test(code)) {
+      return true;
+    }
+    const text = [input.message, input.diagnostic, input.error?.message, input.error?.code]
+      .filter((v) => typeof v === "string" && v.trim())
+      .join(" ");
+    return TRANSIENT_TIMEOUT_RE.test(text);
   }
   return false;
 }
@@ -101,9 +118,10 @@ export function createSubagentPolicyRouter({
     cwd,
     dshOnly = false
   } = {}) {
-    const level = ["low", "medium", "high"].includes(complexity) ? complexity : "medium";
     const state = await configManager.resolveForWorkspace(cwd, { reload: false, syncNative: false });
     const cfg = state.config;
+    const requestedLevel = typeof complexity === "string" ? complexity.trim() : "";
+    const level = requestedLevel && Object.hasOwn(cfg.routing, requestedLevel) ? requestedLevel : "medium";
 
     if (Array.isArray(failedCandidates)) {
       for (const failed of failedCandidates) {

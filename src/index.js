@@ -80,6 +80,10 @@ import {
 } from "./features/subagent-yaml-config.js";
 import { createSubagentPolicyRouter } from "./features/subagent-policy-router.js";
 import {
+  hasAgentTeamsService,
+  isAgentTeamEnabled
+} from "./features/dsh-agent-team-mcp.js";
+import {
   buildRoutingSystemAppend,
   createDshSubagentMcpServer
 } from "./features/dsh-subagent-mcp.js";
@@ -99,7 +103,7 @@ import {
   createAcpToolRegistry,
   markRootRegistryAgent
 } from "./dsh/tool-executor.js";
-import { createSessionStore } from "./protocol/session-store.js";
+import { createSessionStore, resolveSessionStorePath } from "./protocol/session-store.js";
 import { isHarnessSnapshot } from "./dsh/prompt.js";
 import { serviceOf, trimmed } from "./util.js";
 
@@ -141,11 +145,20 @@ const BUILTIN_RUNTIME_KEY = BUILTIN_AGENTS.map((a) => a.id).join(",");
 function acquireRuntime(ctx, config) {
   const host = runtimeHostOf(ctx);
   let runtime = host[RUNTIME_KEY];
+  const sessionStorePath = resolveSessionStorePath(config?.sessionStoreFile);
   if (runtime && runtime.director && runtime.turnRegistry && runtime.builtinKey === BUILTIN_RUNTIME_KEY) {
     if (runtime.detachTimer != null) { clearTimeout(runtime.detachTimer); runtime.detachTimer = null; }
     runtime.finalized = false;
     if (runtime.onFinalize) runtime.onFinalize.clear();
     runtime.director.updateConfig(config);
+    if (runtime.director.sessionStore?.path !== sessionStorePath) {
+      const nextStore = createSessionStore({ path: sessionStorePath });
+      if (typeof runtime.director.setSessionStore === "function") {
+        runtime.director.setSessionStore(nextStore);
+      } else {
+        runtime.director.sessionStore = nextStore;
+      }
+    }
     runtime.director.isSessionActive = (sid) => runtime.turnRegistry.get(sid) !== undefined;
     for (const turn of runtime.turnRegistry.turns.values()) {
       if (turn && typeof turn === "object") turn.ctx = ctx;
@@ -174,7 +187,7 @@ function acquireRuntime(ctx, config) {
   }
   const turnRegistry = new TurnRegistry();
   const director = new AcpDirector(config, {
-    sessionStore: createSessionStore(),
+    sessionStore: createSessionStore({ path: sessionStorePath }),
     isSessionActive: (sid) => turnRegistry.get(sid) !== undefined
   });
   const commandStore = new AcpCommandStore({
@@ -517,14 +530,19 @@ export function apply(ctx, config = {}) {
       });
 
   const injectedFingerprints = new Map();
-  const resolveContextText = async (cwd) => {
+  const resolveContextText = async (cwd, dshSessionId) => {
     if (!dshSubagentMcp || !isAbsolute(cwd ?? "")) return "";
     let resolvedConfig;
     try {
       const resolved = await subagentConfigManager.resolveForWorkspace(cwd, { reload: false, syncNative: true });
       resolvedConfig = resolved?.config;
     } catch {}
-    const text = buildRoutingSystemAppend(resolvedConfig);
+    const agent = dshSessionId
+      ? (agentsServiceRef?.get?.(dshSessionId) ?? serviceOf(ctx, "agents")?.get?.(dshSessionId))
+      : undefined;
+    const hasAgentTeams = hasAgentTeamsService(ctx);
+    const teamEnabled = hasAgentTeams && isAgentTeamEnabled(ctx, agent);
+    const text = buildRoutingSystemAppend(resolvedConfig, { hasAgentTeams, teamEnabled });
     return typeof text === "string" ? text.trim() : "";
   };
 
@@ -546,7 +564,9 @@ export function apply(ctx, config = {}) {
     const agent = agentsServiceRef?.get?.(sessionId) ?? serviceOf(ctx, "agents")?.get?.(sessionId);
     const header = agent?.session?.header;
     if (!header || typeof header !== "object") return false;
-    return header.origin === "subagent" || (Number.isInteger(header.subagentDepth) && header.subagentDepth > 0);
+    return header.origin === "subagent"
+      || (Number.isInteger(header.delegationDepth) && header.delegationDepth > 0)
+      || (Number.isInteger(header.subagentDepth) && header.subagentDepth > 0);
   };
 
   director.setSessionHooks({
@@ -559,7 +579,7 @@ export function apply(ctx, config = {}) {
       if (!dshSubagentMcp || !context?.dshSessionId || !isAbsolute(context?.cwd ?? "")) return undefined;
       // Never attach dsh-subagents MCP to a delegated subagent child session (prevents ACP recursion).
       if (isSubagentChildSession(context.dshSessionId)) return undefined;
-      const appendText = await resolveContextText(context.cwd);
+      const appendText = await resolveContextText(context.cwd, context.dshSessionId);
       const issued = await dshSubagentMcp.issueSessionDescriptor(context.dshSessionId, context.cwd);
       const noProxy = withLoopbackNoProxy(process.env.NO_PROXY ?? process.env.no_proxy);
       return {
@@ -576,7 +596,7 @@ export function apply(ctx, config = {}) {
       if (isSubagentChildSession(context.dshSessionId)) {
         return context.prompt;
       }
-      const text = await resolveContextText(context.cwd);
+      const text = await resolveContextText(context.cwd, context.dshSessionId);
       if (!text) return context.prompt;
       const fingerprint = createHash("sha256").update(text).digest("hex").slice(0, 16);
       const memKey = `${context.dshSessionId}::${context.agentId}::${context.conversationId ?? ""}`;

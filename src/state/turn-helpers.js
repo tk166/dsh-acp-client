@@ -124,7 +124,7 @@ function answersMapFromUserQuestions(result) {
   return map;
 }
 
-export async function decisionFromApproval(ctx, agent, event, signal, toolName, subagentLabel = "") {
+export async function decisionFromApproval(ctx, agent, event, signal, toolName, subagentLabel = "", { honorFullAccess = true } = {}) {
   const options = event && Array.isArray(event.options) ? event.options : [];
   if (signal && signal.aborted) return "cancelled";
   if (!agent) return rejectDecision(options);
@@ -153,7 +153,7 @@ export async function decisionFromApproval(ctx, agent, event, signal, toolName, 
     }
   }
 
-  if (isFullAccessSession(ctx, agent)) return allowDecision(options);
+  if (honorFullAccess && isFullAccessSession(ctx, agent)) return allowDecision(options);
 
   const approval = serviceOf(ctx, "approval") || serviceOf(agent && agent.ctx, "approval");
   if (!approval || typeof approval.request !== "function") return rejectDecision(options);

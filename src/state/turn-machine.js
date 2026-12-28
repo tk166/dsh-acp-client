@@ -85,7 +85,7 @@ export {
 };
 
 export class TurnMachine {
-  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, contextWindow, modelCatalog, autoStart = true }) {
+  constructor({ host, sessionId, agent, ctx, label, signal, registry, subagentRouter, weakSubagentGuardMs, streamingArgsGuardMs, stepUsageGraceMs, retryBackoffMs, maxPromptAttempts, prompt, promptKey, cwd, model, reasoningEffort, mode, resolveMode, contextWindow, modelCatalog, onTurnSuccess, autoStart = true }) {
     this.host = host;
     this.sessionId = sessionId;
     this.agent = agent;
@@ -97,6 +97,8 @@ export class TurnMachine {
     this.promptKey = typeof promptKey === "string" ? promptKey : "";
     this.registry = registry;
     this.rootAcpSessionId = host && host.sessionId ? String(host.sessionId) : "";
+    this.onTurnSuccess = typeof onTurnSuccess === "function" ? onTurnSuccess : undefined;
+    this._turnSuccessCommitted = false;
 
     this.streamQueue = [];
     this.rootTools = new ToolCallStore();
@@ -200,11 +202,15 @@ export class TurnMachine {
     this.modelCatalog = modelCatalog && typeof modelCatalog === "object" ? modelCatalog : undefined;
     this.promptInput = prompt;
     this.promptCwd = cwd;
+    const resolvedModeHook = typeof resolveMode === "function"
+      ? () => trimmed(resolveMode())
+      : (trimmed(mode) !== "" ? trimmed(mode) : undefined);
     this.promptHooks = {
       onEvent: (event) => this.onEvent(event),
       signal: this.turnSignal,
       model,
-      reasoningEffort
+      reasoningEffort,
+      ...(resolvedModeHook !== undefined ? { mode: resolvedModeHook } : {})
     };
 
     const ownerId = agent && agent.id !== undefined && agent.id !== null
@@ -234,6 +240,14 @@ export class TurnMachine {
     if (this._started || this.finalized) return;
     this._started = true;
     this.#startPrompt();
+  }
+
+  commitTurnSuccess() {
+    if (this._turnSuccessCommitted) return;
+    this._turnSuccessCommitted = true;
+    if (typeof this.onTurnSuccess === "function") {
+      try { this.onTurnSuccess(); } catch {}
+    }
   }
 
   #createChildMirror({ name, label, prompt, cwd, acpSessionId }) {
@@ -613,9 +627,10 @@ export class TurnMachine {
     let task;
     task = (async () => {
       try {
+        const honorFullAccess = this.host?.honorFullAccessPermissions !== false;
         let result = signal.aborted
           ? "cancelled"
-          : await decisionFromApproval(this.ctx, this.agent, event, signal, mappedName, subLabel);
+          : await decisionFromApproval(this.ctx, this.agent, event, signal, mappedName, subLabel, { honorFullAccess });
         if (state.closedExternally) return;
         if (result && typeof result === "object" && result.answers && typeof result.answers === "object") {
           const built = answerFromQuestions(event, result.answers);
@@ -1813,6 +1828,7 @@ export async function* drainTurnStep(turn, signal, label) {
       yield finishError(upstreamFailureMessage(label, upstream, turn.attempts), "PROVIDER");
       return;
     }
+    if (typeof turn.commitTurnSuccess === "function") turn.commitTurnSuccess();
     yield finishStop();
   } finally {
     if (!handedOffToTools && !cleanedUp) {

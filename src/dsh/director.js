@@ -356,6 +356,15 @@ export class AcpDirector {
     }
   }
 
+  setSessionStore(sessionStore) {
+    this.sessionStore = isObject(sessionStore) ? sessionStore : undefined;
+    for (const host of this.hosts.values()) {
+      if (host && typeof host === "object") {
+        host.sessionStore = this.sessionStore;
+      }
+    }
+  }
+
   setSessionHooks(hooks = {}) {
     if (!isObject(hooks)) return;
     if (Object.hasOwn(hooks, "prepareSession")) {

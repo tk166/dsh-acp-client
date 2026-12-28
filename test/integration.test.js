@@ -538,7 +538,6 @@ test("web client registers composer live stats, settings updates & header badge 
       "plugins.bundle.config:dsh-acp-client",
       "conversation.session.header.utilities:acp-quota",
       "conversation.hero.options:acp-quota-hero",
-      "conversation.session.header.utilities:acp-update-badge",
       "tool.call.toolview:acp_native_result"
     ]
   );

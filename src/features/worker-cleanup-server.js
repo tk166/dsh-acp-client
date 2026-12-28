@@ -18,6 +18,8 @@ export function isHostBusy(host) {
   if (!host || typeof host !== "object") return false;
   return Boolean(
     host.busy
+    || (typeof host.isStarting === "function" && host.isStarting())
+    || host._ensureInflight
     || host._sessionOpening
     || host._preparing
     || host.hasActiveSubagents?.()

@@ -17,7 +17,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { trimmed } from "../util.js";
 
 export const REPLAY_GRACE_MS = 300;
@@ -49,6 +49,16 @@ export class SessionLoadError extends Error {
 
 function defaultStorePath() {
   return join(homedir(), ".dsh", "dsh-acp-client", "sessions.json");
+}
+
+export function resolveSessionStorePath(input) {
+  const raw = trimmed(input);
+  if (raw === "") return defaultStorePath();
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/") || raw.startsWith("~\\")) {
+    return resolve(join(homedir(), raw.slice(2)));
+  }
+  return resolve(raw);
 }
 
 function storeKey(dshSessionId, agentId) {
@@ -177,7 +187,7 @@ function withStoreLock(file, fn) {
 }
 
 export function createSessionStore({ path } = {}) {
-  const file = trimmed(path) || defaultStorePath();
+  const file = resolveSessionStorePath(path);
   let cache = null;
   let sig = null;
 

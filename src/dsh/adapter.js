@@ -3,7 +3,7 @@
  */
 
 import { LlmAdapter } from "@deepseek-ai/dsh-llm";
-import { CODEBUDDY_ID, agentByPreset, agentByProvider, loginNameOf } from "./agents.js";
+import { CODEBUDDY_ID, CODEX_ID, agentByPreset, agentByProvider, loginNameOf } from "./agents.js";
 import { defaultContextWindow, isWellFormedModelId } from "./models.js";
 import { presetOf, workspaceOf } from "./preset.js";
 import {
@@ -89,6 +89,34 @@ function selectedModelId(options) {
 
 function selectedReasoningEffort(options) {
   return trimmed(options && options.config && options.config.reasoningEffort) || trimmed(options && options.reasoningEffort);
+}
+
+function permissionPresetOf(ctx, agent) {
+  const session = agent && typeof agent === "object" ? agent.session : undefined;
+  if (!session) return "";
+  const presets = serviceOf(ctx, "permissionPresets") || serviceOf(agent && agent.ctx, "permissionPresets");
+  if (presets && typeof presets.current === "function") {
+    try {
+      return trimmed(presets.current(session));
+    } catch {
+      // Fail-Closed when permissionPresets service is present but lookup fails
+      return "read-only";
+    }
+  }
+  return "";
+}
+
+export function resolveAcpModeForPermissionPreset(agentId, preset, config = {}) {
+  if (trimmed(agentId) !== CODEX_ID) return "";
+  const p = trimmed(preset);
+  if (p === "danger-full-access") {
+    return config && config.honorFullAccessPermissions === false
+      ? "workspace-write"
+      : "agent-full-access";
+  }
+  if (p === "workspace-write" || p === "auto") return "workspace-write";
+  if (p === "read-only") return "read-only";
+  return "";
 }
 
 export function resolveAcpContextWindow({ director, catalog, provider, modelInfo, modelId = "" } = {}) {
@@ -378,8 +406,10 @@ export async function* streamTurn(options, deps = {}) {
         cwd,
         model: modelId,
         reasoningEffort: selectedReasoningEffort(options),
+        resolveMode: () => resolveAcpModeForPermissionPreset(agentId, permissionPresetOf(ctx, agent), config),
         ...(catalog !== undefined ? { modelCatalog: catalog } : {}),
         ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(typeof commitPromptTransform === "function" ? { onTurnSuccess: commitPromptTransform } : {}),
         autoStart: false
       });
     } catch (err) {
@@ -393,9 +423,6 @@ export async function* streamTurn(options, deps = {}) {
     }
     registry.set(sessionId, turn);
     recordDeliveredMessageIds(host, deliveredIdsForTurn);
-    if (typeof commitPromptTransform === "function") {
-      try { commitPromptTransform(); } catch {}
-    }
     turn.start();
   }
 

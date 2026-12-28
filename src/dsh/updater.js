@@ -691,6 +691,31 @@ export class AcpUpdater {
     const pkgPath = join(this.pluginRoot, "package.json");
     const pkg = this.#readPackageJson(pkgPath);
     const currentVersion = extractSemver(pkg && pkg.version);
+    const isCustomFork = typeof currentVersion === "string" && /-sa01(?:\.|$)/i.test(currentVersion);
+    if (isCustomFork) {
+      return {
+        id: target.id,
+        kind: target.kind,
+        group: target.group,
+        agentId: null,
+        name: target.name,
+        description: target.description,
+        installed: true,
+        packageManager: "custom-fork",
+        currentVersion,
+        latestVersion: currentVersion,
+        localSha: null,
+        remoteSha: null,
+        branch: null,
+        updateAvailable: false,
+        checkSupported: false,
+        updateSupported: false,
+        requiresRestart: false,
+        status: "up-to-date",
+        note: "个人定制版（sa01），已锁定自动更新；请通过 git 或本地构建包手动升级",
+        error: null
+      };
+    }
     const isGit = this.#hasGitRepo();
     let localSha = null;
     let remoteSha = null;

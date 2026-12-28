@@ -13,7 +13,11 @@ const SA_MCP_LABELS = Object.freeze({
   dsh_schedule_create: "创建定时/定期任务",
   dsh_schedule_list: "列出定时/定期任务",
   dsh_schedule_view: "查看定时/定期任务",
-  dsh_schedule_edit: "编辑定时/定期任务"
+  dsh_schedule_edit: "编辑定时/定期任务",
+  team_task_create: "创建共享任务",
+  team_task_list: "查看共享任务板",
+  team_task_get: "读取共享任务详情",
+  team_task_update: "更新共享任务"
 });
 
 function saFirstString(obj, keys) {

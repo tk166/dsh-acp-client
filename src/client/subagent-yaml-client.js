@@ -106,8 +106,9 @@ function bindSaYamlConfigClient(ctx, container, options = {}) {
     }
 
     const routing = data.config?.routing ?? {};
-    const routeLine = ["low", "medium", "high"].map((k) => `${k}: ${(routing[k] ?? []).join(" → ") || "无"}`).join(" | ");
-    const routeP = el("p", `复杂度排序：${routeLine}`);
+    const routeKeys = ["low", "medium", "high", ...Object.keys(routing).filter((k) => !["low", "medium", "high"].includes(k))];
+    const routeLine = routeKeys.map((k) => `${k}: ${(routing[k] ?? []).join(" → ") || "无"}`).join(" | ");
+    const routeP = el("p", `路由排序：${routeLine}`);
     routeP.className = "agy-muted";
     content.append(routeP);
 

@@ -28,7 +28,15 @@ export const YAML_CONFIG_PATH = "/plugins/dsh-acp-client/subagent-yaml";
 
 const MAX_YAML_BYTES = 64 * 1024;
 const COMPLEXITIES = ["low", "medium", "high"];
+const ROUTING_KEY_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const PERMISSIONS = ["read-only", "workspace-write", "inherit"];
+
+export function orderedRoutingKeys(routing) {
+  const extra = routing && typeof routing === "object"
+    ? Object.keys(routing).filter((key) => !COMPLEXITIES.includes(key))
+    : [];
+  return [...COMPLEXITIES, ...extra];
+}
 
 export const DEFAULT_SUBAGENT_CONFIG = Object.freeze({
   version: 1,
@@ -43,6 +51,8 @@ export const DEFAULT_SUBAGENT_CONFIG = Object.freeze({
     syncNativeDefinitions: true,
     relaxQuotaThresholdOnExhaustion: false,
     proactiveDelegation: true,
+    subagentStallSeconds: 180,
+    subagentMaxTurnSeconds: 900,
     systemPromptAppend: ""
   },
   agents: {
@@ -160,6 +170,8 @@ export function validateMergedSubagentConfig(raw, pluginConfig = {}) {
     syncNativeDefinitions: defaultsIn.syncNativeDefinitions !== false,
     relaxQuotaThresholdOnExhaustion: defaultsIn.relaxQuotaThresholdOnExhaustion === true,
     proactiveDelegation: defaultsIn.proactiveDelegation !== false,
+    subagentStallSeconds: positiveInt(defaultsIn.subagentStallSeconds, "defaults.subagentStallSeconds", 0, 3600, 180),
+    subagentMaxTurnSeconds: positiveInt(defaultsIn.subagentMaxTurnSeconds, "defaults.subagentMaxTurnSeconds", 0, 7200, 900),
     systemPromptAppend
   };
 
@@ -277,8 +289,19 @@ export function validateMergedSubagentConfig(raw, pluginConfig = {}) {
 
   const routingIn = isPlainObject(raw.routing) ? raw.routing : {};
   const routing = {};
-  for (const level of COMPLEXITIES) {
-    const list = Array.isArray(routingIn[level]) ? routingIn[level] : [];
+  const routingLevels = [...COMPLEXITIES];
+  for (const key of Object.keys(routingIn)) {
+    if (COMPLEXITIES.includes(key)) continue;
+    if (routingIn[key] === null) continue;
+    if (!ROUTING_KEY_RE.test(key)) throw new Error(`routing 包含无效路由类型名：${key}`);
+    routingLevels.push(key);
+  }
+  for (const level of routingLevels) {
+    const rawList = routingIn[level];
+    if (rawList !== undefined && !Array.isArray(rawList)) {
+      throw new Error(`routing.${level} 必须为角色名数组`);
+    }
+    const list = Array.isArray(rawList) ? rawList : [];
     const cleaned = [];
     for (const ref of list) {
       if (typeof ref !== "string" || !ref.trim()) throw new Error(`routing.${level} 包含无效角色名`);

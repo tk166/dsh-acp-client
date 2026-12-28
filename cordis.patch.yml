@@ -6,6 +6,7 @@
 #
 # Optional config (all values are optional):
 #
+#   sessionStoreFile         custom path for sessions.json (default: ~/.dsh/dsh-acp-client/sessions.json)
 #   command / args / env     overlay for CodeBuddy only
 #   agents.<id>:             overlay for one agent (`codebuddy`, `claude`, `codex`, `grok`, `agy`, `kimi`, `glm`, `minimax`, `qianwen`)
 #     command, args, env

@@ -141,15 +141,26 @@ export function normalizeTodos(list) {
   const out = [];
   const indexByContent = new Map();
   for (const item of items) {
-    let content = "";
-    let status = "pending";
+    let baseContent = "";
+    let rawStatus = "";
     if (typeof item === "string" && item.trim() !== "") {
-      content = item.trim();
+      baseContent = item.trim();
     } else if (isObject(item)) {
-      content = firstString(item, ["content", "title", "text", "task", "description"]);
-      status = normalizeTodoStatus(item.status);
+      baseContent = firstString(item, ["content", "title", "text", "task", "description"]);
+      rawStatus = trimmed(item.status).toLowerCase();
     }
-    if (content === "") continue;
+    if (baseContent === "") continue;
+    let content = baseContent;
+    let status;
+    if (rawStatus === "skipped") {
+      status = "completed";
+      if (!/(?:\(已跳过\)|\(skipped\))$/i.test(content)) content = `${content} (已跳过)`;
+    } else if (rawStatus === "failed") {
+      status = "pending";
+      if (!/(?:\(失败\)|\(failed\))$/i.test(content)) content = `${content} (失败)`;
+    } else {
+      status = normalizeTodoStatus(rawStatus);
+    }
     const existingIdx = indexByContent.get(content);
     if (existingIdx !== undefined) {
       out[existingIdx] = { content, status };

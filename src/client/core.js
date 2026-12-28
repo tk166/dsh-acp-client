@@ -3457,10 +3457,8 @@ window.__ModuleLoader__.load({
         { name: "conversation.hero.options", id: "acp-quota-hero", order: 10 },
         AcpQuotaHeroChips
       )));
-      stops.push(slots.inject("conversation.session.header.utilities", () => slots.register(
-        { name: "conversation.session.header.utilities", id: "acp-update-badge", order: -10 },
-        AcpUpdateHeaderChip
-      )));
+      // Custom sa01 fork: top-right `acp-update-badge` header chip intentionally disabled
+      // to prevent accidental one-click overwrites of the custom plugin build.
 
       if (ctx && typeof ctx.effect === "function") {
         ctx.effect(() => () => {

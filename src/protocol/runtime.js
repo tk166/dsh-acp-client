@@ -62,6 +62,7 @@ import {
   CODEBUDDY_POST_CANCEL_SETTLE_MS,
   DEFAULT_PERMISSION_TIMEOUT_MS,
   INIT_TIMEOUT_MS,
+  SESSION_RESTORE_TIMEOUT_MS,
   MAX_CHILD_SESSIONS,
   MAX_PERMISSION_OUTCOMES,
   MAX_TERMINALS,
@@ -184,6 +185,11 @@ export class AcpSessionRuntime {
     this.currentThoughtLevel = "";
     this.thoughtConfigId = "thought_level";
     this.thoughtConfigSeen = false;
+    this.currentModeId = "";
+    this.availableModeIds = new Set();
+    this.modeConfigId = "mode";
+    this.modeConfigSeen = false;
+    this.modeSwitchMethod = null;
     this.modelSwitchMethod = null;
     this.configOptionSupported = null;
 
@@ -351,6 +357,9 @@ export class AcpSessionRuntime {
       if (model !== "") await this.setModel(model);
       const effort = trimmed(hooks.reasoningEffort);
       if (effort !== "") await this.setThoughtLevel(effort);
+      const rawMode = typeof hooks.mode === "function" ? hooks.mode() : hooks.mode;
+      const mode = trimmed(rawMode);
+      if (mode !== "") await this.setMode(mode);
 
       onEvent({ type: "user", sessionId: this.sessionId, text: promptPreview(prompt) });
       const wasPostCancelPrompt = this._lastCancelAt > 0 && Date.now() - this._lastCancelAt < POST_CANCEL_RETRY_WINDOW_MS;
@@ -522,6 +531,7 @@ export class AcpSessionRuntime {
       if (!parsed.currentId) parsed.currentId = confirmed;
       this.currentModelId = confirmed;
       this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result));
+      this.#applyModeState(result);
       this.#emitCatalog(parsed);
     };
 
@@ -562,12 +572,77 @@ export class AcpSessionRuntime {
       this.configOptionSupported = true;
       const parsed = parseModelCatalog(result);
       this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result), value);
+      this.#applyModeState(result);
       this.#emitCatalog(parsed);
       return true;
     } catch (err) {
       if (!isMethodNotFound(err)) throw err;
       this.configOptionSupported = false;
       return false;
+    }
+  }
+
+  async setMode(modeId) {
+    const value = trimmed(modeId);
+    if (value === "") return false;
+    if (!this.sessionId) throw new WorkspaceError("session-missing", "no ACP session is open");
+    if (this.currentModeId === value) return false;
+
+    const restrictive = value === "read-only" || value === "workspace-write";
+    const failOrSkip = (reason) => {
+      if (restrictive) {
+        throw new WorkspaceError("mode-sync-failed", `failed to enforce restrictive ACP mode "${value}": ${reason}`);
+      }
+      return false;
+    };
+    const isInvalidParams = (err) => {
+      const text = err && err.message ? String(err.message) : String(err ?? "");
+      return /-32602\b/.test(text) || /invalid params/i.test(text);
+    };
+
+    if (this.availableModeIds.size > 0 && !this.availableModeIds.has(value)) {
+      return failOrSkip("mode is not advertised by agent");
+    }
+
+    const useSetMode = this.modeSwitchMethod === "session/set_mode"
+      || this.configOptionSupported === false
+      || (this.generation === 2 && !this.modeConfigSeen);
+
+    if (!useSetMode) {
+      try {
+        const configId = this.modeConfigId || "mode";
+        const result = await this.#request("session/set_config_option", this.#configOptionParams(configId, value), this.configTimeoutMs);
+        this.modeSwitchMethod = "session/set_config_option";
+        this.configOptionSupported = true;
+        this.lastActivityAt = Date.now();
+        this.#applyModeState(result, value);
+        const parsed = parseModelCatalog(result);
+        if (parsed.models.length > 0 || parsed.currentId) this.#emitCatalog(parsed);
+        return true;
+      } catch (err) {
+        const canFallbackToSetMode = this.generation !== 2 && (isMethodNotFound(err) || isInvalidParams(err));
+        if (canFallbackToSetMode) {
+          this.modeSwitchMethod = "session/set_mode";
+        } else if (isMethodNotFound(err)) {
+          return failOrSkip("session/set_config_option not supported");
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (this.generation === 2) {
+      return failOrSkip("mode config option not exposed in ACP v2 session");
+    }
+    try {
+      const result = await this.#request("session/set_mode", { sessionId: this.sessionId, modeId: value }, this.configTimeoutMs);
+      this.modeSwitchMethod = "session/set_mode";
+      this.lastActivityAt = Date.now();
+      this.#applyModeState(result, value);
+      return true;
+    } catch (err) {
+      if (isMethodNotFound(err)) return failOrSkip("session/set_mode not supported");
+      throw err;
     }
   }
 
@@ -709,6 +784,61 @@ export class AcpSessionRuntime {
       return;
     }
     if (trimmed(fallbackValue) !== "") this.currentThoughtLevel = trimmed(fallbackValue);
+  }
+
+  #applyModeState(payload, fallbackModeId = "") {
+    let seenCurrent = "";
+    if (isObject(payload)) {
+      if (trimmed(payload.currentModeId) !== "") {
+        seenCurrent = trimmed(payload.currentModeId);
+      }
+      if (isObject(payload.modes)) {
+        if (trimmed(payload.modes.currentModeId) !== "") {
+          seenCurrent = trimmed(payload.modes.currentModeId);
+        }
+        if (Array.isArray(payload.modes.availableModes)) {
+          const next = new Set();
+          for (const item of payload.modes.availableModes) {
+            const id = trimmed(item && (item.id ?? item.value));
+            if (id !== "") next.add(id);
+          }
+          if (next.size > 0) this.availableModeIds = next;
+        }
+      }
+      if (Array.isArray(payload.configOptions)) {
+        const modeOpt = payload.configOptions.find((opt) => {
+          if (!isObject(opt)) return false;
+          const optId = trimmed(opt.configId ?? opt.id);
+          return optId === "mode" || trimmed(opt.category) === "mode";
+        });
+        if (modeOpt) {
+          const optId = trimmed(modeOpt.configId ?? modeOpt.id);
+          if (optId !== "") this.modeConfigId = optId;
+          this.modeConfigSeen = true;
+          if (trimmed(modeOpt.currentValue) !== "") {
+            seenCurrent = trimmed(modeOpt.currentValue);
+          }
+          if (Array.isArray(modeOpt.options)) {
+            const next = new Set();
+            const collect = (list) => {
+              for (const item of list) {
+                if (!isObject(item)) continue;
+                if (Array.isArray(item.options)) collect(item.options);
+                const id = trimmed(item.value ?? item.id);
+                if (id !== "") next.add(id);
+              }
+            };
+            collect(modeOpt.options);
+            if (next.size > 0) this.availableModeIds = next;
+          }
+        }
+      }
+    }
+    if (seenCurrent !== "") {
+      this.currentModeId = seenCurrent;
+    } else if (trimmed(fallbackModeId) !== "") {
+      this.currentModeId = trimmed(fallbackModeId);
+    }
   }
 
   #clearCancelAck() {
@@ -972,7 +1102,7 @@ export class AcpSessionRuntime {
           cwd: workspace,
           mcpServers: effectiveMcpServers,
           ...(sessionMeta ? { _meta: sessionMeta } : {})
-        }, INIT_TIMEOUT_MS);
+        }, SESSION_RESTORE_TIMEOUT_MS);
         const sessionMs = Date.now() - sessionStartedAt;
         throwIfSuperseded();
         this.cwd = workspace;
@@ -1005,6 +1135,7 @@ export class AcpSessionRuntime {
         const parsed = parseModelCatalog(result);
         if (parsed.currentId) this.currentModelId = parsed.currentId;
         this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(result));
+        this.#applyModeState(result);
         this.#emitCatalog(parsed);
         if (persist && this.sessionStore && typeof this.sessionStore.save === "function") {
           try {
@@ -1022,9 +1153,7 @@ export class AcpSessionRuntime {
           try { this.#killChild(); } catch {}
           throw err;
         }
-        if (this.sessionStore && typeof this.sessionStore.markFresh === "function") {
-          try { this.sessionStore.markFresh(this.dshSessionId, this.agentId); } catch {}
-        }
+        // Preserve saved session mapping on load error/timeout (never silently markFresh and wipe history).
         try { this.#killChild(); } catch {}
         throw new SessionLoadError(redact(err && err.message ? err.message : String(err)), {
           agentName: this.loginName,
@@ -1073,6 +1202,7 @@ export class AcpSessionRuntime {
     const parsed = parseModelCatalog(created);
     if (parsed.currentId) this.currentModelId = parsed.currentId;
     this.#applyThoughtLevel(parsed.thoughtLevel ?? parseThoughtLevel(created));
+    this.#applyModeState(created);
     this.#emitCatalog(parsed);
     if (persist && this.sessionStore && typeof this.sessionStore.save === "function") {
       try {
@@ -1970,6 +2100,7 @@ export class AcpSessionRuntime {
   }
 
   #applyCatalogUpdate(update) {
+    this.#applyModeState(update);
     const parsed = catalogFromUpdate(update);
     if (!parsed) return;
     if (parsed.currentId) this.currentModelId = parsed.currentId;
@@ -2040,6 +2171,11 @@ export class AcpSessionRuntime {
     this.currentThoughtLevel = "";
     this.thoughtConfigId = "thought_level";
     this.thoughtConfigSeen = false;
+    this.currentModeId = "";
+    this.availableModeIds.clear();
+    this.modeConfigId = "mode";
+    this.modeConfigSeen = false;
+    this.modeSwitchMethod = null;
     this.modelSwitchMethod = null;
     this.configOptionSupported = null;
     this._inflightPromptId = null;
